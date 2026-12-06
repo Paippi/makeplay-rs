@@ -13,3 +13,4 @@ record that supersedes the old one. Copy [`template.md`](template.md) to
 | [0004](0004-encoding-decisions.md) | How conversions are encoded | Accepted |
 | [0005](0005-configuration.md) | Configuration: profiles of device, choices and encoding | Accepted |
 | [0006](0006-running-and-change-detection.md) | Running plans and detecting changes | Accepted |
+| [0007](0007-watch-mode.md) | Watch mode: settled events plus periodic rescans | Accepted |
