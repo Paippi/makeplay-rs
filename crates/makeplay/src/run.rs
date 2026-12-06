@@ -12,6 +12,7 @@
 
 use crate::analyze::{Analysis, VideoAnalysis, analyze};
 use crate::config::{Config, Profile};
+use crate::embed;
 use crate::library;
 use canplay::find_sidecars;
 use makeplay_plan::args::{Prepared, ffmpeg_args, subtitle_update_args};
@@ -34,6 +35,11 @@ pub enum Outcome {
     Converted {
         output: PathBuf,
         elapsed: Duration,
+    },
+    /// The sidecar was put into the original video (and deleted), and the output linked.
+    Embedded {
+        output: PathBuf,
+        sidecar: String,
     },
     /// Only the subtitles changed: the previous output was remuxed with the new ones.
     SubtitlesUpdated {
@@ -133,6 +139,16 @@ pub fn run_video<'a>(
     opts: RunOptions,
     mut on_start: impl FnMut(&Analysis<'a>),
 ) -> Result<Vec<(&'a str, Outcome)>, String> {
+    run(config, video, opts, &mut on_start, true)
+}
+
+fn run<'a>(
+    config: &'a Config,
+    video: &Path,
+    opts: RunOptions,
+    on_start: &mut dyn FnMut(&Analysis<'a>),
+    allow_embed: bool,
+) -> Result<Vec<(&'a str, Outcome)>, String> {
     let id = SourceId::of(video).map_err(|e| format!("can't read {}: {e}", video.display()))?;
 
     // Skip the probe entirely when every profile is up to date.
@@ -160,6 +176,41 @@ pub fn run_video<'a>(
     }
 
     let analysis = analyze(config, video).map_err(|e| format!("can't probe: {e}"))?;
+
+    // A profile may put the sidecar into the original instead of remuxing a copy. The
+    // original changes, so everything is redone with it, and the outputs become links.
+    let mut embed_error = None;
+    let wanted = analysis
+        .profiles
+        .iter()
+        .zip(&outcomes)
+        .filter(|(_, (_, done))| done.is_none())
+        .find_map(|(a, _)| embed::embeddable(&analysis, a));
+    if let (true, Some(sub)) = (allow_embed, wanted) {
+        match embed::embed(&analysis, &sub) {
+            Ok(()) => {
+                let SubtitleRef::External { file_name } = &sub.source else {
+                    unreachable!()
+                };
+                let mut outcomes = run(config, video, opts, on_start, false)?;
+                for (name, outcome) in &mut outcomes {
+                    let embeds = config
+                        .profiles
+                        .iter()
+                        .any(|p| p.name == *name && p.embed_into_original);
+                    if let (true, Outcome::Linked(output)) = (embeds, &*outcome) {
+                        *outcome = Outcome::Embedded {
+                            output: output.clone(),
+                            sidecar: file_name.clone(),
+                        };
+                    }
+                }
+                return Ok(outcomes);
+            }
+            Err(e) => embed_error = Some(e),
+        }
+    }
+
     for ((_, outcome), a) in outcomes.iter_mut().zip(&analysis.profiles) {
         if outcome.is_some() {
             continue;
@@ -179,7 +230,11 @@ pub fn run_video<'a>(
                 let _ = std::fs::remove_file(old);
             }
         }
+        let failed_embed = embed_error
+            .as_ref()
+            .filter(|_| embed::embeddable(&analysis, a).is_some());
         let result = match &a.decision {
+            _ if failed_embed.is_some() => Err(failed_embed.cloned().unwrap_or_default()),
             Err(e) => Err(e.to_string()),
             Ok(Decision::Link) => {
                 link(video, &a.output).map(|()| Outcome::Linked(a.output.clone()))

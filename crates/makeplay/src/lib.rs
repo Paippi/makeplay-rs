@@ -7,6 +7,7 @@
 
 pub mod analyze;
 pub mod config;
+pub mod embed;
 pub mod library;
 pub mod report;
 pub mod run;

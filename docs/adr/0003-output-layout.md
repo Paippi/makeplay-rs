@@ -1,6 +1,6 @@
 # 0003. One output folder per profile, mirroring the library
 
-- **Status:** Accepted
+- **Status:** Accepted; the "originals are never modified" rule has an opt-in exception in ADR-0010
 - **Date:** 2026-12-06
 
 ## Context
