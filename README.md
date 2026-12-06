@@ -24,6 +24,17 @@ again only handles videos that are new or changed since the last run (see
 `docs/adr/0006`). A video that fails isn't retried until it changes, or `--retry-failed`
 is given.
 
+## Switching from another tool
+
+If an output folder already has converted videos in the same layout (for example from a
+script makeplay replaces), run `makeplay adopt` once before `run` or `watch`. It records
+those outputs as up to date without converting anything, so only new and changed
+videos are converted. Stop the old tool first.
+
+`makeplay adopt --relink` also replaces outputs of videos that play as they are (for
+example re-encoded copies made by a tool that converted everything) with hard links to
+the originals, saving their space. It probes every video and deletes those copies.
+
 ## Run it as a service
 
 `makeplay watch` processes the library, then keeps watching it: new or changed videos

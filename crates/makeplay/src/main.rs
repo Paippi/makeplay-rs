@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand};
 use makeplay::analyze::analyze;
 use makeplay::config::Config;
-use makeplay::run::{Outcome, RunOptions, run_video};
+use makeplay::run::{Adopted, Outcome, RunOptions, adopt_video, run_video};
 use makeplay::watch::{WatchOptions, remove_partials, watch};
 use makeplay::{library, report};
 use makeplay_plan::Decision;
@@ -37,6 +37,16 @@ enum Command {
         #[arg(long)]
         retry_failed: bool,
         /// Videos to process (default: the whole library).
+        files: Vec<PathBuf>,
+    },
+    /// Record outputs that already exist (e.g. made by a script makeplay replaces) as up to
+    /// date, so they aren't converted again. Nothing is converted.
+    Adopt {
+        /// Also replace outputs of videos that play as they are (re-encoded copies) with
+        /// hard links to the originals. Probes every video; deletes those copies.
+        #[arg(long)]
+        relink: bool,
+        /// Videos whose outputs to adopt (default: the whole library).
         files: Vec<PathBuf>,
     },
     /// Process the library, then keep watching it and process new and changed videos.
@@ -80,6 +90,7 @@ fn main() -> ExitCode {
                 ExitCode::SUCCESS
             }
         }
+        Command::Adopt { relink, files } => adopt(&config, relink, files),
         Command::Watch { settle, rescan } => {
             let removed = remove_partials(&config);
             if removed > 0 {
@@ -218,4 +229,58 @@ fn plan(config: &Config, commands: bool, files: Vec<PathBuf>) -> ExitCode {
         files.len()
     );
     ExitCode::SUCCESS
+}
+
+fn adopt(config: &Config, relink: bool, files: Vec<PathBuf>) -> ExitCode {
+    let Ok(files) = videos(config, files) else {
+        return ExitCode::FAILURE;
+    };
+    let rel = |p: &Path| {
+        p.strip_prefix(&config.library)
+            .unwrap_or(p)
+            .display()
+            .to_string()
+    };
+    let (mut adopted, mut relinked, mut recorded, mut missing, mut failed) = (0, 0, 0, 0, 0);
+    for file in &files {
+        match adopt_video(config, file, relink) {
+            Err(e) => {
+                println!("{}: {e}", rel(file));
+                failed += 1;
+            }
+            Ok(results) => {
+                for (profile, result) in results {
+                    match result {
+                        Adopted::Adopted(output) => {
+                            println!("{}: {profile} adopted {}", rel(file), rel(&output));
+                            adopted += 1;
+                        }
+                        Adopted::Relinked { output, replaced } => {
+                            let what: Vec<_> = replaced.iter().map(|p| rel(p)).collect();
+                            println!(
+                                "{}: {profile} replaced {} with a link -> {}",
+                                rel(file),
+                                what.join(", "),
+                                rel(&output)
+                            );
+                            relinked += 1;
+                        }
+                        Adopted::AlreadyRecorded => recorded += 1,
+                        Adopted::NoOutput => missing += 1,
+                    }
+                }
+            }
+        }
+    }
+    println!(
+        "\n{} videos: {adopted} outputs adopted, {relinked} replaced with links, \
+         {recorded} already recorded, {missing} without an output (handled on the next run), \
+         {failed} failed",
+        files.len()
+    );
+    if failed > 0 {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
 }
