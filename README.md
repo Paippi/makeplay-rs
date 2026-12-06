@@ -44,12 +44,12 @@ user service for it, with setup steps in its comments.
 
 ```
 movies/action60.mkv
-  livingroom (raspberry-pi-3): transcode -> rp3/movies/action60.mkv
+  livingroom (raspberry-pi-3+kodi): transcode -> rp3/movies/action60.mkv
     video     encode #0 (h264) as H.264 1920x1080 at 30.000 fps, crf 19 slower, level 4.2, 4 refs, max 5.0 Mbps
     audio     copy #1 (dts, und)
     why       1920x1080 at 60.000 fps exceeds the device's limits
 movies/plays.mp4
-  livingroom (raspberry-pi-3): plays as it is -> link rp3/movies/plays.mp4
+  livingroom (raspberry-pi-3+kodi): plays as it is -> link rp3/movies/plays.mp4
 ```
 
 Needs `ffmpeg` and `ffprobe` on the `PATH`. Linux (or another Unix).

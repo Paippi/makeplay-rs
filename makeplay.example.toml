@@ -7,7 +7,7 @@ library = "~/Videos"
 # One profile per device. Videos the device plays as they are get linked into output_dir;
 # the rest are converted into it, keeping the library's folder structure.
 [profiles.livingroom]
-device = "raspberry-pi-3"   # catalog id, { file = "device.toml" }, or an inline profile
+device = "raspberry-pi-3+kodi"   # catalog id, { file = "device.toml" }, or an inline profile
 output_dir = "rp3"          # relative to the library, or absolute
 
 [profiles.livingroom.audio]

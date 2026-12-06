@@ -61,7 +61,7 @@ checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 [[package]]
 name = "canplay"
 version = "0.3.0"
-source = "git+https://github.com/Paippi/canplay-rs?branch=feat%2Fsidecar-loading#332f36ab97db5cff3c99e6ba408f51da7c6fab7f"
+source = "git+https://github.com/Paippi/canplay-rs?branch=feat%2Fsidecar-loading#472078829965dc4777cf8a6e9e19a6c0961e8d5b"
 dependencies = [
  "serde",
  "serde_json",

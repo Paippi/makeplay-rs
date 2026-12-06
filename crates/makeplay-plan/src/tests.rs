@@ -4,7 +4,7 @@ use canplay::{CheckOptions, SelectOptions, check, find_sidecars, select};
 use std::path::Path;
 
 fn pi3() -> DeviceProfile {
-    canplay::catalog::get("raspberry-pi-3")
+    canplay::catalog::get("raspberry-pi-3+kodi")
         .unwrap()
         .profile
         .clone()
