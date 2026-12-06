@@ -173,6 +173,12 @@ fn process(config: &Config, opts: RunOptions, files: &[PathBuf]) -> (usize, usiz
                 Outcome::Converted { output, elapsed } => {
                     format!("converted in {} -> {}", duration(*elapsed), rel(output))
                 }
+                Outcome::Embedded { output, sidecar } => {
+                    format!(
+                        "{sidecar} embedded into the original, linked -> {}",
+                        rel(output)
+                    )
+                }
                 Outcome::SubtitlesUpdated { output, elapsed } => {
                     format!(
                         "subtitles updated in {} -> {}",

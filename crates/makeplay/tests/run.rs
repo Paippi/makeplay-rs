@@ -415,3 +415,94 @@ fn relinking_replaces_copies() {
     }
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn embedding_subtitles_into_originals() {
+    if !has_ffmpeg() {
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("makeplay-embed-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let small = "-f lavfi -i testsrc2=s=320x240:r=25:d=1 -f lavfi -i sine=d=1 -c:v libx264 -profile:v baseline -pix_fmt yuv420p -c:a aac";
+    for name in ["a.mp4", "b.mkv", "c.mp4", "broken.mp4"] {
+        ffmpeg(&format!("{small} {}", root.join(name).display()));
+    }
+    let srt = "1\n00:00:00,000 --> 00:00:01,000\nHello\n";
+    for name in ["a.en.srt", "b.en.srt", "c.en.srt"] {
+        std::fs::write(root.join(name), srt).unwrap();
+    }
+    std::fs::write(root.join("broken.en.srt"), [0u8, 159, 146, 150, 0, 1]).unwrap();
+
+    let soft = |embed: bool| {
+        CONFIG.replace(
+            r#"audio = [{ codec = "aac", max_channels = 2 }] }"#,
+            r#"audio = [{ codec = "aac", max_channels = 2 }], subtitles = { soft = ["subrip", "mov_text"] } }"#,
+        ) + &format!("\n[profiles.small.subtitles]\nlanguages = [\"en\"]\nembed_into_original = {embed}\n")
+    };
+    let soft = |embed: bool| soft(embed).replace("subtitles = { languages = [\"en\"] }\n", "");
+    let config = Config::parse(&soft(true), &root).unwrap();
+    let run = |c: &Config, name: &str| {
+        run_video(c, &root.join(name), RunOptions::default(), |_| {})
+            .unwrap()
+            .remove(0)
+            .1
+    };
+    let inode = |p: &str| std::fs::metadata(root.join(p)).unwrap().ino();
+    let subs = |p: &str| {
+        probe(&root.join(p))
+            .streams
+            .into_iter()
+            .filter(|s| s.kind == canplay::StreamKind::Subtitle)
+            .map(|s| {
+                let language = s.language().map(str::to_owned);
+                (s.codec_name.unwrap(), language, s.disposition.default)
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // MP4: the sidecar becomes a default mov_text track in the original, and goes away
+    assert_eq!(
+        run(&config, "a.mp4"),
+        Outcome::Embedded {
+            output: root.join("out/a.mp4"),
+            sidecar: "a.en.srt".into()
+        }
+    );
+    assert_eq!(
+        subs("a.mp4"),
+        [("mov_text".to_owned(), Some("eng".to_owned()), true)]
+    );
+    assert!(!root.join("a.en.srt").exists());
+    assert_eq!(inode("out/a.mp4"), inode("a.mp4"));
+    assert_eq!(run(&config, "a.mp4"), Outcome::UpToDate);
+
+    // Matroska keeps it as SRT
+    assert!(matches!(run(&config, "b.mkv"), Outcome::Embedded { .. }));
+    assert_eq!(
+        subs("b.mkv"),
+        [("subrip".to_owned(), Some("eng".to_owned()), true)]
+    );
+
+    // off by default: a remuxed copy, the original untouched
+    let config_off = Config::parse(&soft(false), &root).unwrap();
+    assert!(matches!(
+        run(&config_off, "c.mp4"),
+        Outcome::Converted { .. }
+    ));
+    assert!(subs("c.mp4").is_empty());
+    assert!(root.join("c.en.srt").exists());
+
+    // a broken sidecar: the original and the sidecar stay as they were
+    let before = std::fs::read(root.join("broken.mp4")).unwrap();
+    assert!(matches!(run(&config, "broken.mp4"), Outcome::Failed(e) if e.contains("can't embed")));
+    assert_eq!(std::fs::read(root.join("broken.mp4")).unwrap(), before);
+    assert!(root.join("broken.en.srt").exists());
+    let leftovers: Vec<_> = std::fs::read_dir(&root)
+        .unwrap()
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|n| n.contains("makeplay-embed"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+    std::fs::remove_dir_all(&root).unwrap();
+}

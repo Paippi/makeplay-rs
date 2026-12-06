@@ -111,6 +111,7 @@ struct SubtitleConfig {
     variants: Vec<String>,
     burn: bool,
     prefer_external: bool,
+    embed_into_original: bool,
 }
 
 impl Default for SubtitleConfig {
@@ -120,6 +121,7 @@ impl Default for SubtitleConfig {
             variants: vec!["full".into(), "sdh".into(), "forced".into()],
             burn: false,
             prefer_external: true,
+            embed_into_original: false,
         }
     }
 }
@@ -168,6 +170,9 @@ pub struct Profile {
     pub select: SelectOptions,
     pub check: CheckOptions,
     pub settings: Settings,
+    /// Put sidecar subtitles into the original video (and delete the sidecar) when that's
+    /// all that keeps it from being linked. Off by default: it changes the library.
+    pub embed_into_original: bool,
 }
 
 impl Config {
@@ -287,6 +292,7 @@ impl Config {
                     container,
                     prefer,
                 },
+                embed_into_original: p.subtitles.embed_into_original,
             });
         }
 
@@ -382,6 +388,7 @@ mod tests {
         .unwrap();
         assert_eq!(c.profiles[0].device_label, "raspberry-pi-3");
         assert!(!c.profiles[0].check.burn_subtitles);
+        assert!(!c.profiles[0].embed_into_original);
     }
 
     #[test]

@@ -18,6 +18,9 @@ languages = ["en"]                    # in order of preference; empty = no subti
 variants = ["full", "sdh", "forced"]  # acceptable kinds, in order of preference
 burn = false                          # true: always burn in, even if the player could show them
 prefer_external = true                # a Movie.en.srt beats an embedded track of the same kind
+embed_into_original = false           # true: when a Movie.en.srt is all that keeps a video from
+                                      # being linked, put it into the original video and delete
+                                      # it, so the output stays a link (changes your library files)
 
 [profiles.livingroom.encode]
 crf = 19                    # lower = better quality, bigger files

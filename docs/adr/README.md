@@ -9,10 +9,11 @@ record that supersedes the old one. Copy [`template.md`](template.md) to
 |-----|-------|--------|
 | [0001](0001-record-architecture-decisions.md) | Record architecture decisions | Accepted |
 | [0002](0002-single-machine-first.md) | Single machine first, structured for a coordinator and workers | Accepted |
-| [0003](0003-output-layout.md) | One output folder per profile, mirroring the library | Accepted |
+| [0003](0003-output-layout.md) | One output folder per profile, mirroring the library | Accepted, amended by 0010 |
 | [0004](0004-encoding-decisions.md) | How conversions are encoded | Accepted |
 | [0005](0005-configuration.md) | Configuration: profiles of device, choices and encoding | Accepted |
 | [0006](0006-running-and-change-detection.md) | Running plans and detecting changes | Accepted |
 | [0007](0007-watch-mode.md) | Watch mode: settled events plus periodic rescans | Accepted |
 | [0008](0008-subtitle-only-updates.md) | Subtitle-only changes remux the previous output | Accepted |
 | [0009](0009-adopting-existing-outputs.md) | Adopting existing outputs | Accepted |
+| [0010](0010-embedding-subtitles-into-originals.md) | Embedding subtitles into originals (opt-in) | Accepted |
