@@ -215,3 +215,85 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
     }
     out
 }
+
+/// Hash of the video stream's packets, to tell whether video was re-encoded.
+fn video_hash(p: &Path) -> String {
+    let out = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(p)
+        .args(["-map", "0:v", "-c", "copy", "-f", "md5", "-"])
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn subtitle_changes_reuse_the_conversion() {
+    if !has_ffmpeg() {
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("makeplay-subs-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    ffmpeg(&format!(
+        "-f lavfi -i testsrc2=s=1280x720:r=25:d=1 -f lavfi -i sine=d=1 -c:v libx264 -pix_fmt yuv420p -c:a aac {}",
+        root.join("big.mkv").display()
+    ));
+    // the same small device, but its player shows SRT and mov_text subtitles
+    let soft = CONFIG.replace(
+        r#"audio = [{ codec = "aac", max_channels = 2 }] }"#,
+        r#"audio = [{ codec = "aac", max_channels = 2 }], subtitles = { soft = ["subrip", "mov_text"] } }"#,
+    );
+    let config = Config::parse(&soft, &root).unwrap();
+    let run = || {
+        run_video(
+            &config,
+            &root.join("big.mkv"),
+            RunOptions::default(),
+            |_| {},
+        )
+        .unwrap()
+        .remove(0)
+        .1
+    };
+    let out = root.join("out/big.mp4");
+    let srt = root.join("big.en.srt");
+    let subtitle_streams = || {
+        probe(&out)
+            .streams
+            .iter()
+            .filter(|s| s.codec_name.as_deref() == Some("mov_text"))
+            .count()
+    };
+
+    assert!(matches!(run(), Outcome::Converted { .. }));
+    let encoded = video_hash(&out);
+    assert_eq!(subtitle_streams(), 0);
+
+    // adding a sidecar: remux the output, video untouched
+    std::fs::write(&srt, "1\n00:00:00,000 --> 00:00:01,000\nHello\n").unwrap();
+    assert!(matches!(run(), Outcome::SubtitlesUpdated { .. }));
+    assert_eq!(subtitle_streams(), 1);
+    assert_eq!(video_hash(&out), encoded);
+
+    // editing it: the same
+    std::fs::write(&srt, "1\n00:00:00,000 --> 00:00:01,000\nHello again\n").unwrap();
+    assert!(matches!(run(), Outcome::SubtitlesUpdated { .. }));
+    assert_eq!(video_hash(&out), encoded);
+
+    // removing it: the subtitle track goes too
+    std::fs::remove_file(&srt).unwrap();
+    assert!(matches!(run(), Outcome::SubtitlesUpdated { .. }));
+    assert_eq!(subtitle_streams(), 0);
+    assert_eq!(video_hash(&out), encoded);
+    assert_eq!(run(), Outcome::UpToDate);
+
+    // replacing the video itself: a full conversion
+    ffmpeg(&format!(
+        "-f lavfi -i testsrc=s=1280x720:r=25:d=1 -f lavfi -i sine=d=1 -c:v libx264 -pix_fmt yuv420p -c:a aac {}",
+        root.join("big.mkv").display()
+    ));
+    assert!(matches!(run(), Outcome::Converted { .. }));
+    assert_ne!(video_hash(&out), encoded);
+    std::fs::remove_dir_all(&root).unwrap();
+}

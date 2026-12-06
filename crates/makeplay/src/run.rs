@@ -5,12 +5,16 @@
 //! the output and whether it failed. A video is redone only when that identity changes, so
 //! replacing a file (even with rsync, which keeps the old modification time) or adding a
 //! sidecar triggers a redo, while linking it for another profile doesn't.
+//!
+//! When only the subtitle sidecars changed and the conversion would otherwise be the same,
+//! the previous output is remuxed with the new subtitle track instead of converted again:
+//! seconds instead of hours.
 
 use crate::analyze::{Analysis, VideoAnalysis, analyze};
 use crate::config::{Config, Profile};
 use crate::library;
 use canplay::find_sidecars;
-use makeplay_plan::args::{Prepared, ffmpeg_args};
+use makeplay_plan::args::{Prepared, ffmpeg_args, subtitle_update_args};
 use makeplay_plan::{Burn, Decision, Plan, SubtitleRef, VideoPlan};
 use serde::{Deserialize, Serialize};
 use std::os::unix::fs::MetadataExt;
@@ -28,6 +32,11 @@ pub enum Outcome {
     FailedBefore(String),
     Linked(PathBuf),
     Converted {
+        output: PathBuf,
+        elapsed: Duration,
+    },
+    /// Only the subtitles changed: the previous output was remuxed with the new ones.
+    SubtitlesUpdated {
         output: PathBuf,
         elapsed: Duration,
     },
@@ -69,6 +78,13 @@ impl SourceId {
     }
 }
 
+impl SourceId {
+    /// Same video file, ignoring the sidecars.
+    fn same_video(&self, other: &Self) -> bool {
+        (self.ino, self.size, self.mtime_ns) == (other.ino, other.size, other.mtime_ns)
+    }
+}
+
 fn mtime_ns(m: &std::fs::Metadata) -> i128 {
     i128::from(m.mtime()) * 1_000_000_000 + i128::from(m.mtime_nsec())
 }
@@ -79,6 +95,9 @@ struct State {
     source: SourceId,
     output: Option<PathBuf>,
     error: Option<String>,
+    /// `Plan::key_without_subtitles` of the conversion that made the output.
+    #[serde(default)]
+    plan_key: Option<String>,
 }
 
 fn state_path(config: &Config, profile: &Profile, video: &Path) -> PathBuf {
@@ -146,7 +165,15 @@ pub fn run_video<'a>(
             continue;
         }
         let state_file = state_path(config, a.profile, video);
-        if let Some(old) = load_state(&state_file).and_then(|s| s.output) {
+        let previous = load_state(&state_file);
+        let plan_key = match &a.decision {
+            Ok(Decision::Convert(plan)) => Some(plan.key_without_subtitles()),
+            _ => None,
+        };
+        let subtitles_only = previous
+            .as_ref()
+            .is_some_and(|p| subtitles_only_change(p, &id, &a.output, plan_key.as_deref()));
+        if let Some(old) = previous.and_then(|s| s.output) {
             // A previous output under another name (e.g. .mkv, now .mp4) would be stale.
             if old != a.output {
                 let _ = std::fs::remove_file(old);
@@ -156,6 +183,13 @@ pub fn run_video<'a>(
             Err(e) => Err(e.to_string()),
             Ok(Decision::Link) => {
                 link(video, &a.output).map(|()| Outcome::Linked(a.output.clone()))
+            }
+            Ok(Decision::Convert(plan)) if subtitles_only && !plan.burns_subtitles() => {
+                let started = Instant::now();
+                update_subtitles(&analysis, plan, &a.output).map(|()| Outcome::SubtitlesUpdated {
+                    output: a.output.clone(),
+                    elapsed: started.elapsed(),
+                })
             }
             Ok(Decision::Convert(plan)) => {
                 on_start(a);
@@ -172,6 +206,7 @@ pub fn run_video<'a>(
                     source: id.clone(),
                     output: Some(a.output.clone()),
                     error: None,
+                    plan_key,
                 },
                 o,
             ),
@@ -180,6 +215,7 @@ pub fn run_video<'a>(
                     source: id.clone(),
                     output: None,
                     error: Some(e.clone()),
+                    plan_key: None,
                 },
                 Outcome::Failed(e),
             ),
@@ -192,6 +228,53 @@ pub fn run_video<'a>(
         .into_iter()
         .map(|(n, o)| (n, o.expect("every profile handled")))
         .collect())
+}
+
+/// Whether only the sidecars changed since `previous` made `output` with the same plan
+/// (apart from subtitles), so the output can be remuxed instead of converted again.
+fn subtitles_only_change(
+    previous: &State,
+    now: &SourceId,
+    output: &Path,
+    plan_key: Option<&str>,
+) -> bool {
+    previous.error.is_none()
+        && previous.source != *now
+        && previous.source.same_video(now)
+        && previous.output.as_deref() == Some(output)
+        && output.exists()
+        && plan_key.is_some()
+        && previous.plan_key.as_deref() == plan_key
+}
+
+/// Remux the existing `output` with `plan`'s subtitle track, keeping its video and audio.
+fn update_subtitles(v: &VideoAnalysis, plan: &Plan, output: &Path) -> Result<(), String> {
+    let dir = v.video.parent().unwrap_or(Path::new("."));
+    let mut prepared = Prepared::default();
+    if let Some(s) = &plan.subtitle
+        && let SubtitleRef::External { file_name } = &s.source
+    {
+        prepared.sidecar = Some(dir.join(file_name));
+    }
+    let partial = partial_path(output);
+    let args = subtitle_update_args(plan, output, &v.video, &prepared, &partial)
+        .map_err(|e| e.to_string())?;
+    let out = Command::new("ffmpeg")
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .output()
+        .map_err(|e| format!("can't run ffmpeg: {e}"))?;
+    if out.status.success() {
+        std::fs::rename(&partial, output)
+            .map_err(|e| format!("can't replace {}: {e}", output.display()))
+    } else {
+        let _ = std::fs::remove_file(&partial);
+        Err(format!(
+            "ffmpeg failed to update subtitles: {}",
+            last_lines(&out.stderr)
+        ))
+    }
 }
 
 /// Hard link `source` at `output`, replacing whatever is there. Falls back to a relative

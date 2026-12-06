@@ -115,6 +115,28 @@ pub struct Plan {
     pub subtitle: Option<SubtitlePlan>,
 }
 
+impl Plan {
+    /// Identifies everything about the plan except its soft subtitle track. Two plans with
+    /// the same key produce the same video and audio, so when only the subtitles change, an
+    /// existing output can be remuxed with [`args::subtitle_update_args`] instead of
+    /// converted again. Built from the plan's debug form: stable for one version of
+    /// makeplay; a new version may differ, which only costs a full conversion.
+    pub fn key_without_subtitles(&self) -> String {
+        format!(
+            "{:?}",
+            Plan {
+                subtitle: None,
+                ..self.clone()
+            }
+        )
+    }
+
+    /// Whether subtitles are burned into the picture (then they're part of the video).
+    pub fn burns_subtitles(&self) -> bool {
+        matches!(&self.video, VideoPlan::Encode(e) if e.burn.is_some())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum VideoPlan {
     Copy { index: u32 },

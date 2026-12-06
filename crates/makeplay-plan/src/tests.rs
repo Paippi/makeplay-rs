@@ -1,5 +1,5 @@
 use super::*;
-use crate::args::{ArgsError, Prepared, ffmpeg_args};
+use crate::args::{ArgsError, Prepared, ffmpeg_args, subtitle_update_args};
 use canplay::{CheckOptions, SelectOptions, check, find_sidecars, select};
 use std::path::Path;
 
@@ -373,4 +373,54 @@ fn no_encodable_target() {
         plan(&p, &sel, &report, &device, &Settings::default()),
         Err(PlanError::NoVideoTarget)
     );
+}
+
+#[test]
+fn subtitle_only_changes_keep_the_key() {
+    let streams = [
+        r#"{"index":0,"codec_type":"video","codec_name":"hevc","width":1920,"height":1080,"pix_fmt":"yuv420p","avg_frame_rate":"24/1"}"#.to_owned(),
+        audio(1, "aac", 2, r#","disposition":{"default":1}"#),
+    ];
+    let without = probe("matroska,webm", 8_000_000, &[&streams[0], &streams[1]]);
+    let before = convert(decide(&without, &pi3(), &[]));
+    let cars = find_sidecars("in.mkv", ["in.en.srt"]);
+    let after = convert(decide(&without, &pi3(), &cars));
+    assert!(before.subtitle.is_none() && after.subtitle.is_some());
+    assert_eq!(
+        before.key_without_subtitles(),
+        after.key_without_subtitles()
+    );
+    assert!(!after.burns_subtitles());
+
+    let prepared = Prepared {
+        sidecar: Some("/lib/in.en.srt".into()),
+        ..Default::default()
+    };
+    let args = subtitle_update_args(
+        &after,
+        Path::new("/out/in.mp4"),
+        Path::new("/lib/in.mkv"),
+        &prepared,
+        Path::new("/out/.in.mp4.partial"),
+    )
+    .unwrap()
+    .iter()
+    .map(|a| a.to_string_lossy().into_owned())
+    .collect::<Vec<_>>()
+    .join(" ");
+    assert!(
+        args.contains("-i /out/in.mp4 -i /lib/in.en.srt -map 0:v:0 -c:v copy -map 0:a:0 -c:a copy"),
+        "{args}"
+    );
+    assert!(
+        args.contains("-map 1:0 -c:s mov_text -disposition:s:0 default"),
+        "{args}"
+    );
+
+    // a different encode is a different key
+    let mut other = after.clone();
+    if let VideoPlan::Encode(e) = &mut other.video {
+        e.crf = 23;
+    }
+    assert_ne!(other.key_without_subtitles(), after.key_without_subtitles());
 }
