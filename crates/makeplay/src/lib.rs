@@ -10,3 +10,4 @@ pub mod config;
 pub mod library;
 pub mod report;
 pub mod run;
+pub mod watch;

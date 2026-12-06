@@ -1,0 +1,28 @@
+# systemd user service for makeplay watch.
+#
+#   mkdir -p ~/.config/systemd/user ~/.config/makeplay
+#   cp contrib/makeplay.service ~/.config/systemd/user/
+#   cp makeplay.example.toml ~/.config/makeplay/makeplay.toml   # and edit it
+#   cargo install --path crates/makeplay                         # installs ~/.cargo/bin/makeplay
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now makeplay
+#   journalctl --user -u makeplay -f
+#
+# To keep it running when you're logged out (e.g. on a server): sudo loginctl enable-linger $USER
+
+[Unit]
+Description=makeplay: keep the video library playable on your devices
+
+[Service]
+ExecStart=%h/.cargo/bin/makeplay --config %h/.config/makeplay/makeplay.toml watch
+# ffmpeg and ffprobe from the system
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+# Encoding uses every core for hours: keep the rest of the machine responsive.
+Nice=10
+CPUWeight=20
+IOSchedulingClass=idle
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,309 @@
+//! Watching the library: process videos as they arrive or change.
+//!
+//! File system events mark videos as pending. A pending video is processed once it has had
+//! no events for the settle time and its size hasn't changed between two checks, so copies
+//! still in progress (scp, rsync, Samba) are never picked up half-written. A new or changed
+//! subtitle sidecar marks its video. A periodic full rescan catches anything the events
+//! missed, such as changes made while makeplay wasn't running.
+
+use crate::config::Config;
+use crate::library;
+use canplay::parse_sidecar;
+use notify::{EventKind, RecursiveMode, Watcher};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy)]
+pub struct WatchOptions {
+    /// Quiet time before a changed video is checked.
+    pub settle: Duration,
+    /// How often to rescan the whole library.
+    pub rescan: Duration,
+}
+
+impl Default for WatchOptions {
+    fn default() -> Self {
+        Self {
+            settle: Duration::from_secs(10),
+            rescan: Duration::from_secs(3600),
+        }
+    }
+}
+
+/// Videos waiting for their files to settle.
+#[derive(Debug, Default)]
+pub struct Pending {
+    /// Last event time, and the size at the last check.
+    videos: BTreeMap<PathBuf, (Instant, Option<u64>)>,
+}
+
+impl Pending {
+    pub fn mark(&mut self, video: PathBuf, now: Instant) {
+        self.videos.insert(video, (now, None));
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.videos.is_empty()
+    }
+
+    /// Videos ready to process: quiet for `settle`, with the same size as at the previous
+    /// check. `size` returns `None` for files that are gone, which are dropped.
+    pub fn ready(
+        &mut self,
+        now: Instant,
+        settle: Duration,
+        size: impl Fn(&Path) -> Option<u64>,
+    ) -> Vec<PathBuf> {
+        let mut ready = Vec::new();
+        self.videos.retain(|path, (last, checked)| {
+            if now.duration_since(*last) < settle {
+                return true;
+            }
+            match size(path) {
+                None => false,
+                Some(s) if *checked == Some(s) => {
+                    ready.push(path.clone());
+                    false
+                }
+                Some(s) => {
+                    *checked = Some(s);
+                    *last = now;
+                    true
+                }
+            }
+        });
+        ready
+    }
+}
+
+/// The videos an event at `path` concerns: the video itself, every video in a folder that
+/// appeared, or the video a subtitle sidecar belongs to.
+pub fn affected(config: &Config, path: &Path) -> Vec<PathBuf> {
+    if ignored(config, path) {
+        return Vec::new();
+    }
+    if path.is_dir() {
+        return library::scan(path, &output_dirs(config)).unwrap_or_default();
+    }
+    if library::is_video(path) {
+        return vec![path.to_path_buf()];
+    }
+    // A sidecar: find its video among the files next to it.
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return Vec::new();
+    };
+    let dir = path.parent().unwrap_or(Path::new("."));
+    library::siblings(path)
+        .into_iter()
+        .filter(|v| library::is_video(Path::new(v)) && parse_sidecar(v, name).is_some())
+        .map(|v| dir.join(v))
+        .collect()
+}
+
+/// Outside the library, inside an output folder, or hidden (partial files, state).
+fn ignored(config: &Config, path: &Path) -> bool {
+    let Ok(rel) = path.strip_prefix(&config.library) else {
+        return true;
+    };
+    config
+        .profiles
+        .iter()
+        .any(|p| path.starts_with(&p.output_dir))
+        || rel
+            .components()
+            .any(|c| c.as_os_str().to_string_lossy().starts_with('.'))
+}
+
+fn output_dirs(config: &Config) -> Vec<PathBuf> {
+    config
+        .profiles
+        .iter()
+        .map(|p| p.output_dir.clone())
+        .collect()
+}
+
+/// Remove partial outputs left by an interrupted run.
+pub fn remove_partials(config: &Config) -> usize {
+    let mut removed = 0;
+    let mut dirs: Vec<PathBuf> = output_dirs(config);
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            match entry.file_type() {
+                Ok(t) if t.is_dir() && name != ".makeplay" => dirs.push(path),
+                Ok(t)
+                    if !t.is_dir()
+                        && name.starts_with('.')
+                        && name.ends_with(".partial")
+                        && std::fs::remove_file(&path).is_ok() =>
+                {
+                    removed += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    removed
+}
+
+/// Watch the library forever, calling `process` for every video that needs a look:
+/// everything at startup and at each rescan, and settled videos after changes.
+pub fn watch(
+    config: &Config,
+    opts: WatchOptions,
+    mut process: impl FnMut(&[PathBuf]),
+) -> Result<(), String> {
+    let (tx, rx) = mpsc::channel();
+    let mut watcher =
+        notify::recommended_watcher(tx).map_err(|e| format!("can't watch files: {e}"))?;
+    watcher
+        .watch(&config.library, RecursiveMode::Recursive)
+        .map_err(|e| format!("can't watch {}: {e}", config.library.display()))?;
+
+    let scan = || {
+        library::scan(&config.library, &output_dirs(config)).map_err(|e| format!("can't scan: {e}"))
+    };
+    process(&scan()?);
+    let mut last_scan = Instant::now();
+    let mut pending = Pending::default();
+
+    loop {
+        match rx.recv_timeout(Duration::from_secs(1)) {
+            Ok(Ok(event)) => {
+                let relevant = matches!(event.kind, EventKind::Create(_) | EventKind::Modify(_));
+                if relevant {
+                    let now = Instant::now();
+                    for path in &event.paths {
+                        for video in affected(config, path) {
+                            pending.mark(video, now);
+                        }
+                    }
+                }
+            }
+            Ok(Err(e)) => eprintln!("watch error: {e}"),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err("file watcher stopped".into()),
+        }
+
+        if !pending.is_empty() {
+            let ready = pending.ready(Instant::now(), opts.settle, |p| {
+                std::fs::metadata(p).ok().map(|m| m.len())
+            });
+            if !ready.is_empty() {
+                process(&ready);
+            }
+        }
+        if last_scan.elapsed() >= opts.rescan {
+            process(&scan()?);
+            last_scan = Instant::now();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
+    #[test]
+    fn waits_until_size_is_stable() {
+        let settle = Duration::from_secs(10);
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let sizes = RefCell::new(HashMap::from([(PathBuf::from("a.mkv"), 100u64)]));
+        let size = |p: &Path| sizes.borrow().get(p).copied();
+
+        let mut pending = Pending::default();
+        pending.mark("a.mkv".into(), at(0));
+        assert!(
+            pending.ready(at(5), settle, size).is_empty(),
+            "not quiet long enough"
+        );
+        assert!(
+            pending.ready(at(10), settle, size).is_empty(),
+            "first size check"
+        );
+
+        // still growing at the next check: wait another settle period
+        sizes.borrow_mut().insert("a.mkv".into(), 200);
+        assert!(pending.ready(at(20), settle, size).is_empty());
+        assert!(
+            pending.ready(at(25), settle, size).is_empty(),
+            "quiet since the last check only 5 s"
+        );
+        assert_eq!(
+            pending.ready(at(30), settle, size),
+            [PathBuf::from("a.mkv")]
+        );
+        assert!(pending.is_empty());
+
+        // a new event restarts the wait
+        pending.mark("a.mkv".into(), at(40));
+        assert!(pending.ready(at(50), settle, size).is_empty());
+        pending.mark("a.mkv".into(), at(55));
+        assert!(pending.ready(at(60), settle, size).is_empty());
+        assert!(pending.ready(at(65), settle, size).is_empty());
+        assert_eq!(pending.ready(at(75), settle, size).len(), 1);
+
+        // deleted files are dropped
+        pending.mark("gone.mkv".into(), at(80));
+        assert!(pending.ready(at(90), settle, size).is_empty());
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn events_map_to_videos() {
+        let root = std::env::temp_dir().join(format!("makeplay-watch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for f in [
+            "shows/a.mkv",
+            "shows/a.en.srt",
+            "shows/b.mkv",
+            "rp3/shows/a.mp4",
+            "new/c.mp4",
+            "new/d.avi",
+        ] {
+            let p = root.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b"").unwrap();
+        }
+        let config = Config::parse(
+            "library = \".\"\n[profiles.p]\ndevice = \"raspberry-pi-3\"\noutput_dir = \"rp3\"",
+            &root,
+        )
+        .unwrap();
+        let rel = |v: Vec<PathBuf>| {
+            v.into_iter()
+                .map(|p| p.strip_prefix(&root).unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            rel(affected(&config, &root.join("shows/b.mkv"))),
+            [Path::new("shows/b.mkv")]
+        );
+        assert_eq!(
+            rel(affected(&config, &root.join("shows/a.en.srt"))),
+            [Path::new("shows/a.mkv")]
+        );
+        assert_eq!(
+            rel(affected(&config, &root.join("new"))),
+            [Path::new("new/c.mp4"), Path::new("new/d.avi")]
+        );
+        // our own outputs, partial files and other files are ignored
+        assert!(affected(&config, &root.join("rp3/shows/a.mp4")).is_empty());
+        assert!(affected(&config, &root.join("shows/.a.mkv.partial")).is_empty());
+        assert!(affected(&config, &root.join("shows/notes.txt")).is_empty());
+        assert!(affected(&config, Path::new("/elsewhere/x.mkv")).is_empty());
+
+        // leftovers of an interrupted conversion
+        std::fs::write(root.join("rp3/shows/.b.mp4.partial"), b"").unwrap();
+        assert_eq!(remove_partials(&config), 1);
+        assert!(root.join("rp3/shows/a.mp4").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}

@@ -2,10 +2,13 @@ use clap::{Parser, Subcommand};
 use makeplay::analyze::analyze;
 use makeplay::config::Config;
 use makeplay::run::{Outcome, RunOptions, run_video};
+use makeplay::watch::{WatchOptions, remove_partials, watch};
 use makeplay::{library, report};
 use makeplay_plan::Decision;
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 /// Keep a video library playable on your devices: link what plays, convert what doesn't.
 #[derive(Parser)]
@@ -36,6 +39,15 @@ enum Command {
         /// Videos to process (default: the whole library).
         files: Vec<PathBuf>,
     },
+    /// Process the library, then keep watching it and process new and changed videos.
+    Watch {
+        /// Seconds a changed file must stay unchanged before it's processed.
+        #[arg(long, default_value_t = 10)]
+        settle: u64,
+        /// Minutes between full rescans of the library (catches anything missed).
+        #[arg(long, default_value_t = 60)]
+        rescan: u64,
+    },
 }
 
 fn main() -> ExitCode {
@@ -53,12 +65,47 @@ fn main() -> ExitCode {
         Command::Run {
             retry_failed,
             files,
-        } => run(&config, RunOptions { retry_failed }, files),
+        } => {
+            let Ok(files) = videos(&config, files) else {
+                return ExitCode::FAILURE;
+            };
+            let (done, failed) = process(&config, RunOptions { retry_failed }, &files);
+            println!(
+                "\n{} videos: {done} linked or converted, {failed} failed",
+                files.len()
+            );
+            if failed > 0 {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        Command::Watch { settle, rescan } => {
+            let removed = remove_partials(&config);
+            if removed > 0 {
+                println!("removed {removed} partial files from an interrupted run");
+            }
+            println!("watching {}", config.library.display());
+            let opts = WatchOptions {
+                settle: Duration::from_secs(settle),
+                rescan: Duration::from_secs(rescan * 60),
+            };
+            let result = watch(&config, opts, |files| {
+                process(&config, RunOptions::default(), files);
+            });
+            match result {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
     }
 }
 
 /// The given files, or every video in the library.
-fn videos(config: &Config, files: Vec<PathBuf>) -> Result<Vec<PathBuf>, ExitCode> {
+fn videos(config: &Config, files: Vec<PathBuf>) -> Result<Vec<PathBuf>, ()> {
     if !files.is_empty() {
         return Ok(files);
     }
@@ -67,18 +114,14 @@ fn videos(config: &Config, files: Vec<PathBuf>) -> Result<Vec<PathBuf>, ExitCode
         .iter()
         .map(|p| p.output_dir.clone())
         .collect();
-    library::scan(&config.library, &exclude).map_err(|e| {
-        eprintln!("error: can't scan {}: {e}", config.library.display());
-        ExitCode::FAILURE
-    })
+    library::scan(&config.library, &exclude)
+        .map_err(|e| eprintln!("error: can't scan {}: {e}", config.library.display()))
 }
 
-fn run(config: &Config, opts: RunOptions, files: Vec<PathBuf>) -> ExitCode {
-    let files = match videos(config, files) {
-        Ok(f) => f,
-        Err(code) => return code,
-    };
-    let rel = |p: &std::path::Path| {
+/// Bring `files` up to date, printing what happens (nothing for videos already up to
+/// date). Returns how many profile outputs were made and how many failed.
+fn process(config: &Config, opts: RunOptions, files: &[PathBuf]) -> (usize, usize) {
+    let rel = |p: &Path| {
         p.strip_prefix(&config.library)
             .unwrap_or(p)
             .display()
@@ -86,61 +129,52 @@ fn run(config: &Config, opts: RunOptions, files: Vec<PathBuf>) -> ExitCode {
     };
     let (mut done, mut failed) = (0, 0);
     for (i, file) in files.iter().enumerate() {
+        let prefix = if files.len() > 1 {
+            format!("[{}/{}] ", i + 1, files.len())
+        } else {
+            String::new()
+        };
         let results = run_video(config, file, opts, |a| {
             println!(
-                "[{}/{}] {}: {} {} ...",
-                i + 1,
-                files.len(),
+                "{prefix}{}: {} {} ...",
                 rel(file),
                 a.profile.name,
                 a.report.verdict
             );
+            let _ = std::io::stdout().flush();
         });
-        match results {
+        let outcomes = match results {
+            Ok(o) => o,
             Err(e) => {
-                println!("[{}/{}] {}: {e}", i + 1, files.len(), rel(file));
+                println!("{prefix}{}: {e}", rel(file));
                 failed += 1;
+                continue;
             }
-            Ok(outcomes) => {
-                for (profile, outcome) in outcomes {
-                    let line = match &outcome {
-                        Outcome::UpToDate => continue,
-                        Outcome::FailedBefore(_) => {
-                            failed += 1;
-                            continue;
-                        }
-                        Outcome::Linked(o) => format!("linked -> {}", rel(o)),
-                        Outcome::Converted { output, elapsed } => {
-                            format!("converted in {} -> {}", duration(*elapsed), rel(output))
-                        }
-                        Outcome::Failed(e) => format!("FAILED: {e}"),
-                    };
-                    match outcome {
-                        Outcome::Failed(_) => failed += 1,
-                        _ => done += 1,
-                    }
-                    println!(
-                        "[{}/{}] {}: {profile} {line}",
-                        i + 1,
-                        files.len(),
-                        rel(file)
-                    );
+        };
+        for (profile, outcome) in outcomes {
+            let line = match &outcome {
+                Outcome::UpToDate => continue,
+                Outcome::FailedBefore(_) => {
+                    failed += 1;
+                    continue;
                 }
+                Outcome::Linked(o) => format!("linked -> {}", rel(o)),
+                Outcome::Converted { output, elapsed } => {
+                    format!("converted in {} -> {}", duration(*elapsed), rel(output))
+                }
+                Outcome::Failed(e) => format!("FAILED: {e}"),
+            };
+            match outcome {
+                Outcome::Failed(_) => failed += 1,
+                _ => done += 1,
             }
+            println!("{prefix}{}: {profile} {line}", rel(file));
         }
     }
-    println!(
-        "\n{} videos: {done} linked or converted, {failed} failed",
-        files.len()
-    );
-    if failed > 0 {
-        ExitCode::FAILURE
-    } else {
-        ExitCode::SUCCESS
-    }
+    (done, failed)
 }
 
-fn duration(d: std::time::Duration) -> String {
+fn duration(d: Duration) -> String {
     let s = d.as_secs();
     match s {
         0..60 => format!("{s}s"),
@@ -150,23 +184,9 @@ fn duration(d: std::time::Duration) -> String {
 }
 
 fn plan(config: &Config, commands: bool, files: Vec<PathBuf>) -> ExitCode {
-    let files = if files.is_empty() {
-        let exclude: Vec<_> = config
-            .profiles
-            .iter()
-            .map(|p| p.output_dir.clone())
-            .collect();
-        match library::scan(&config.library, &exclude) {
-            Ok(f) => f,
-            Err(e) => {
-                eprintln!("error: can't scan {}: {e}", config.library.display());
-                return ExitCode::FAILURE;
-            }
-        }
-    } else {
-        files
+    let Ok(files) = videos(config, files) else {
+        return ExitCode::FAILURE;
     };
-
     let (mut link, mut convert, mut failed) = (0, 0, 0);
     for file in &files {
         match analyze(config, file) {

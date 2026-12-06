@@ -6,8 +6,9 @@ plays it as it is. Videos that play are linked into the device's folder; the res
 converted with FFmpeg, re-encoding only what needs it, with the right audio track and
 subtitles.
 
-**Status:** early. `makeplay plan` shows what would be done and `makeplay run` does it;
-watching the library for new files is next.
+**Status:** early, but usable on one machine: `makeplay plan` shows what would be done,
+`makeplay run` does it, and `makeplay watch` keeps doing it as videos arrive. Sharing the
+work with other machines (a coordinator and workers) is planned.
 
 ## Try it
 
@@ -22,6 +23,13 @@ cargo run --release -p makeplay -- run                   # do it
 again only handles videos that are new or changed since the last run (see
 `docs/adr/0006`). A video that fails isn't retried until it changes, or `--retry-failed`
 is given.
+
+## Run it as a service
+
+`makeplay watch` processes the library, then keeps watching it: new or changed videos
+(and subtitle files) are processed once their copy has finished, and the whole library
+is rescanned every hour to catch anything missed. `contrib/makeplay.service` is a systemd
+user service for it, with setup steps in its comments.
 
 ```
 movies/action60.mkv
