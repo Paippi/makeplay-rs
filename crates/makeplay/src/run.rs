@@ -230,6 +230,65 @@ pub fn run_video<'a>(
         .collect())
 }
 
+/// What `adopt` found for one profile.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Adopted {
+    /// makeplay already has a record for this video.
+    AlreadyRecorded,
+    /// An existing output was recorded as up to date.
+    Adopted(PathBuf),
+    /// No output exists; the video will be converted on the next run.
+    NoOutput,
+}
+
+/// Record outputs that already exist (made by another tool, such as a script makeplay
+/// replaces) as up to date, so they aren't converted again. An output counts if the
+/// video's mirrored path in the profile's output folder exists with the extension
+/// `mp4`, `mkv` or the video's own. Nothing is probed or converted; the record is the same
+/// as after a successful run, so later changes to the video are picked up as usual.
+pub fn adopt_video<'a>(
+    config: &'a Config,
+    video: &Path,
+) -> Result<Vec<(&'a str, Adopted)>, String> {
+    let id = SourceId::of(video).map_err(|e| format!("can't read {}: {e}", video.display()))?;
+    let own = video
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("mkv")
+        .to_owned();
+    let mut extensions = vec![own.as_str(), "mp4", "mkv"];
+    extensions.dedup();
+
+    let mut results = Vec::new();
+    for profile in &config.profiles {
+        let state_file = state_path(config, profile, video);
+        let recorded = load_state(&state_file).is_some_and(|s| {
+            s.source == id && s.error.is_none() && s.output.as_deref().is_some_and(Path::exists)
+        });
+        let found = extensions
+            .iter()
+            .map(|ext| library::output_path(&config.library, &profile.output_dir, video, ext))
+            .find(|p| p.exists());
+        let result = match (recorded, found) {
+            (true, _) => Adopted::AlreadyRecorded,
+            (false, None) => Adopted::NoOutput,
+            (false, Some(output)) => {
+                let state = State {
+                    source: id.clone(),
+                    output: Some(output.clone()),
+                    error: None,
+                    plan_key: None,
+                };
+                save_state(&state_file, &state)
+                    .map_err(|e| format!("can't save state {}: {e}", state_file.display()))?;
+                Adopted::Adopted(output)
+            }
+        };
+        results.push((profile.name.as_str(), result));
+    }
+    Ok(results)
+}
+
 /// Whether only the sidecars changed since `previous` made `output` with the same plan
 /// (apart from subtitles), so the output can be remuxed instead of converted again.
 fn subtitles_only_change(

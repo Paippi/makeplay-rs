@@ -297,3 +297,47 @@ fn subtitle_changes_reuse_the_conversion() {
     assert_ne!(video_hash(&out), encoded);
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn adopting_existing_outputs() {
+    if !has_ffmpeg() {
+        return;
+    }
+    use makeplay::run::{Adopted, adopt_video};
+    let root = std::env::temp_dir().join(format!("makeplay-adopt-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("out/shows")).unwrap();
+    std::fs::create_dir_all(root.join("shows")).unwrap();
+    for name in ["shows/done.mkv", "shows/new.mkv"] {
+        ffmpeg(&format!(
+            "-f lavfi -i testsrc2=s=1280x720:r=25:d=1 -f lavfi -i sine=d=1 -c:v libx264 -pix_fmt yuv420p -c:a aac {}",
+            root.join(name).display()
+        ));
+    }
+    // an output made by an old script, with the mirrored path
+    std::fs::write(root.join("out/shows/done.mp4"), b"made elsewhere").unwrap();
+    let config = Config::parse(CONFIG, &root).unwrap();
+    let adopt = |name: &str| adopt_video(&config, &root.join(name)).unwrap().remove(0).1;
+    let run = |name: &str| {
+        run_video(&config, &root.join(name), RunOptions::default(), |_| {})
+            .unwrap()
+            .remove(0)
+            .1
+    };
+
+    assert_eq!(
+        adopt("shows/done.mkv"),
+        Adopted::Adopted(root.join("out/shows/done.mp4"))
+    );
+    assert_eq!(adopt("shows/done.mkv"), Adopted::AlreadyRecorded);
+    assert_eq!(adopt("shows/new.mkv"), Adopted::NoOutput);
+
+    // the adopted output is left alone; the other video is converted
+    assert_eq!(run("shows/done.mkv"), Outcome::UpToDate);
+    assert_eq!(
+        std::fs::read(root.join("out/shows/done.mp4")).unwrap(),
+        b"made elsewhere"
+    );
+    assert!(matches!(run("shows/new.mkv"), Outcome::Converted { .. }));
+    std::fs::remove_dir_all(&root).unwrap();
+}
