@@ -1,5 +1,5 @@
 [package]
-name = "willplay"
+name = "makeplay"
 description = "Keep a video library playable on your devices: link what plays, convert what doesn't"
 version.workspace = true
 edition.workspace = true
@@ -9,8 +9,9 @@ repository.workspace = true
 
 [dependencies]
 canplay = { workspace = true, features = ["ffprobe", "catalog"] }
-willplay-plan.workspace = true
+makeplay-plan.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 toml.workspace = true
 clap = { version = "4", features = ["derive", "env"] }

@@ -3,8 +3,8 @@
 use crate::config::{Config, Profile};
 use crate::library;
 use canplay::{Probe, Report, Selection, Sidecar, check, find_sidecars, select};
+use makeplay_plan::{Decision, PlanError, plan};
 use std::path::{Path, PathBuf};
-use willplay_plan::{Decision, PlanError, plan};
 
 /// What one profile needs for one video.
 #[derive(Debug)]

@@ -1,0 +1,217 @@
+//! End-to-end: generate a small library with ffmpeg, run makeplay on it, and check the
+//! outputs. Skipped when ffmpeg isn't installed.
+
+use canplay::Probe;
+use makeplay::config::Config;
+use makeplay::run::{Outcome, RunOptions, run_video};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// A small device: H.264 up to 640x480 at 30 fps, AAC audio, no soft subtitles.
+const CONFIG: &str = r#"
+library = "."
+[profiles.small]
+output_dir = "out"
+device = { containers = ["mp4", "mkv"], video = [{ codec = "h264", max_level = "3.0", max_bit_depth = 8, modes = [{ max_width = 640, max_height = 480, max_fps = 30 }] }], audio = [{ codec = "aac", max_channels = 2 }] }
+subtitles = { languages = ["en"] }
+encode = { crf = 35, preset = "ultrafast" }
+"#;
+
+fn ffmpeg(args: &str) {
+    let ok = Command::new("ffmpeg")
+        .args(["-v", "error", "-y"])
+        .args(args.split_whitespace())
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "ffmpeg {args}");
+}
+
+fn has_ffmpeg() -> bool {
+    Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+fn library() -> PathBuf {
+    let root = std::env::temp_dir().join(format!("makeplay-run-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("shows")).unwrap();
+    let src = "-f lavfi -i testsrc2=s=320x240:r=25:d=1 -f lavfi -i sine=d=1";
+    let p = |name: &str| root.join(name).display().to_string();
+
+    // plays as it is
+    ffmpeg(&format!(
+        "{src} -c:v libx264 -profile:v baseline -pix_fmt yuv420p -c:a aac {}",
+        p("plays.mp4")
+    ));
+    // too big: downscale
+    ffmpeg(&format!(
+        "-f lavfi -i testsrc2=s=1280x720:r=25:d=1 -f lavfi -i sine=d=1 -c:v libx264 -pix_fmt yuv420p -c:a aac {}",
+        p("shows/big.mkv")
+    ));
+    // AC-3 audio: re-encode the audio only
+    ffmpeg(&format!(
+        "{src} -c:v libx264 -profile:v baseline -pix_fmt yuv420p -c:a ac3 {}",
+        p("shows/ac3.mkv")
+    ));
+    // English sidecar on a device without soft subtitles: burn in
+    ffmpeg(&format!(
+        "{src} -c:v libx264 -profile:v baseline -pix_fmt yuv420p -c:a aac {}",
+        p("subs.mp4")
+    ));
+    std::fs::write(
+        root.join("subs.en.srt"),
+        "1\n00:00:00,000 --> 00:00:01,000\nHello\n",
+    )
+    .unwrap();
+    root
+}
+
+fn probe(p: &Path) -> Probe {
+    Probe::run(p).unwrap()
+}
+
+#[test]
+fn links_converts_and_remembers() {
+    if !has_ffmpeg() {
+        eprintln!("ffmpeg not found, skipping");
+        return;
+    }
+    let root = library();
+    let config = Config::parse(CONFIG, &root).unwrap();
+    let run = |name: &str| -> Outcome {
+        let mut r = run_video(&config, &root.join(name), RunOptions::default(), |_| {}).unwrap();
+        assert_eq!(r.len(), 1);
+        r.remove(0).1
+    };
+
+    // compatible: hard link to the same file
+    assert_eq!(
+        run("plays.mp4"),
+        Outcome::Linked(root.join("out/plays.mp4"))
+    );
+    let (a, b) = (
+        std::fs::metadata(root.join("plays.mp4")).unwrap(),
+        std::fs::metadata(root.join("out/plays.mp4")).unwrap(),
+    );
+    assert_eq!(a.ino(), b.ino());
+
+    // downscaled into the mirrored folder
+    assert!(matches!(run("shows/big.mkv"), Outcome::Converted { .. }));
+    let big = probe(&root.join("out/shows/big.mp4"));
+    let v = big
+        .streams
+        .iter()
+        .find(|s| s.codec_name.as_deref() == Some("h264"))
+        .unwrap();
+    assert_eq!((v.width, v.height), (Some(640), Some(360)));
+
+    // only the audio re-encoded
+    assert!(matches!(run("shows/ac3.mkv"), Outcome::Converted { .. }));
+    let ac3 = probe(&root.join("out/shows/ac3.mp4"));
+    let codecs: Vec<_> = ac3
+        .streams
+        .iter()
+        .filter_map(|s| s.codec_name.clone())
+        .collect();
+    assert_eq!(codecs, ["h264", "aac"]);
+
+    // subtitles burned in: no subtitle stream in the output
+    assert!(matches!(run("subs.mp4"), Outcome::Converted { .. }));
+    let subs = probe(&root.join("out/subs.mp4"));
+    assert!(
+        subs.streams
+            .iter()
+            .all(|s| s.codec_name.as_deref() != Some("mov_text"))
+    );
+    assert_eq!(subs.streams.len(), 2);
+
+    // nothing to do the second time, even though linking changed plays.mp4's ctime
+    for name in ["plays.mp4", "shows/big.mkv", "shows/ac3.mkv", "subs.mp4"] {
+        assert_eq!(run(name), Outcome::UpToDate, "{name}");
+    }
+
+    // editing the sidecar redoes the video
+    std::fs::write(
+        root.join("subs.en.srt"),
+        "1\n00:00:00,000 --> 00:00:01,000\nHi\n",
+    )
+    .unwrap();
+    assert!(matches!(run("subs.mp4"), Outcome::Converted { .. }));
+
+    // no partial files or temporary directories left behind
+    let leftovers: Vec<_> = walk(&root.join("out"))
+        .into_iter()
+        .filter(|p| p.to_string_lossy().contains(".partial"))
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn failures_are_remembered() {
+    if !has_ffmpeg() {
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("makeplay-fail-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    // AC-3 audio on a device whose only audio codec makeplay can't encode: can't convert
+    ffmpeg(&format!(
+        "-f lavfi -i testsrc2=s=320x240:r=25:d=1 -f lavfi -i sine=d=1 -c:v libx264 -pix_fmt yuv420p -c:a ac3 {}",
+        root.join("a.mkv").display()
+    ));
+    let config = Config::parse(
+        &CONFIG.replace(r#"codec = "aac""#, r#"codec = "opus""#),
+        &root,
+    )
+    .unwrap();
+    let run = |opts| {
+        run_video(&config, &root.join("a.mkv"), opts, |_| {})
+            .unwrap()
+            .remove(0)
+            .1
+    };
+
+    assert!(matches!(run(RunOptions::default()), Outcome::Failed(e) if e.contains("audio codec")));
+    // not retried while the file is unchanged...
+    assert!(matches!(
+        run(RunOptions::default()),
+        Outcome::FailedBefore(_)
+    ));
+    // ...unless asked
+    assert!(matches!(
+        run(RunOptions { retry_failed: true }),
+        Outcome::Failed(_)
+    ));
+
+    // unreadable files are errors, without state
+    std::fs::write(root.join("broken.mkv"), b"not a video").unwrap();
+    assert!(
+        run_video(
+            &config,
+            &root.join("broken.mkv"),
+            RunOptions::default(),
+            |_| {}
+        )
+        .is_err()
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+fn walk(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            out.extend(walk(&p));
+        } else {
+            out.push(p);
+        }
+    }
+    out
+}

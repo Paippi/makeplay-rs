@@ -64,7 +64,7 @@ mod tests {
 
     #[test]
     fn scans_and_names() {
-        let root = std::env::temp_dir().join(format!("willplay-scan-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("makeplay-scan-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         for f in [
             "a/foo.mkv",

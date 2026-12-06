@@ -5,7 +5,7 @@
 
 ## Context
 
-willplay replaces a bash script that watched a folder on a low-powered home server and
+makeplay replaces a bash script that watched a folder on a low-powered home server and
 converted every video for a Raspberry Pi 3. The goal is a system where a coordinator on
 that server hands conversion jobs to workers, including a faster desktop PC whenever it's
 online, with jobs split into analysis and encoding and identical results shared between
@@ -15,18 +15,18 @@ need rewriting.
 
 ## Decision
 
-willplay is built in steps, as a Cargo workspace:
+makeplay is built in steps, as a Cargo workspace:
 
-1. **Single machine** (this version): one `willplay` program scans and watches the
+1. **Single machine** (this version): one `makeplay` program scans and watches the
    library, analyses each video with canplay, and links or converts it.
 2. **Coordinator and workers**, added as further crates (a coordinator, a worker and a
    shared protocol crate) that reuse the same pieces.
 
-The decision logic lives in its own crate, **`willplay-plan`**: given canplay's probe,
+The decision logic lives in its own crate, **`makeplay-plan`**: given canplay's probe,
 selection and report, and the owner's encoding settings, it returns either "link" or a
 complete conversion plan, and turns plans into FFmpeg arguments. It is pure (no files, no
 processes), so it is fully testable and can run on either side of a future
-coordinator/worker split. File handling, scanning and execution live in the `willplay`
+coordinator/worker split. File handling, scanning and execution live in the `makeplay`
 crate.
 
 ## Alternatives considered
