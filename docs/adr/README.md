@@ -1,0 +1,14 @@
+# Architecture decision records
+
+Each file records one architectural decision: the situation, what was decided and what
+follows from it. Records are never rewritten once accepted; a changed decision gets a new
+record that supersedes the old one. Copy [`template.md`](template.md) to
+`NNNN-short-title.md` with the next free number and add it below.
+
+| ADR | Title | Status |
+|-----|-------|--------|
+| [0001](0001-record-architecture-decisions.md) | Record architecture decisions | Accepted |
+| [0002](0002-single-machine-first.md) | Single machine first, structured for a coordinator and workers | Accepted |
+| [0003](0003-output-layout.md) | One output folder per profile, mirroring the library | Accepted |
+| [0004](0004-encoding-decisions.md) | How conversions are encoded | Accepted |
+| [0005](0005-configuration.md) | Configuration: profiles of device, choices and encoding | Accepted |

@@ -1,0 +1,30 @@
+# willplay configuration. Copy to willplay.toml and adjust.
+
+# The video library. Searched recursively; hidden folders and output folders are skipped.
+# ~ is your home folder.
+library = "~/Videos"
+
+# One profile per device. Videos the device plays as they are get linked into output_dir;
+# the rest are converted into it, keeping the library's folder structure.
+[profiles.livingroom]
+device = "raspberry-pi-3"   # catalog id, { file = "device.toml" }, or an inline profile
+output_dir = "rp3"          # relative to the library, or absolute
+
+[profiles.livingroom.audio]
+# language = "fi"           # preferred audio language; default: the original-language track
+
+[profiles.livingroom.subtitles]
+languages = ["en"]                    # in order of preference; empty = no subtitles
+variants = ["full", "sdh", "forced"]  # acceptable kinds, in order of preference
+burn = false                          # true: always burn in, even if the player could show them
+prefer_external = true                # a Movie.en.srt beats an embedded track of the same kind
+
+[profiles.livingroom.encode]
+crf = 19                    # lower = better quality, bigger files
+preset = "slower"           # slower = smaller files, longer encodes
+audio_bitrate = "192k"      # per two channels
+max_audio_channels = 6
+# container = "mp4"         # or "mkv"; default: MP4 when the device supports it
+prefer = "resolution"       # or "frame_rate": for videos beyond the device's limits,
+                            # keep the resolution (1080p60 -> 1080p30) or the frame rate
+                            # (1080p60 -> 720p60, when the device has a 720p60 mode)
