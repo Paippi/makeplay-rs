@@ -5,7 +5,7 @@
 
 ## Context
 
-`willplay run` carries out the decisions of ADR-0003 and ADR-0004. It must never leave a
+`makeplay run` carries out the decisions of ADR-0003 and ADR-0004. It must never leave a
 half-written file where a player could find it, must not redo work on every run, and
 must notice when a video is replaced or its subtitles change. The bash script it
 replaces skipped a video when its output was newer than the source's change time
@@ -16,8 +16,8 @@ file, while `scp` overwrites in place.
 
 ## Decision
 
-**State files.** For every video and profile, willplay records the source's identity in
-`<output_dir>/.willplay/<relative path>.json`: inode, size and modification time of the
+**State files.** For every video and profile, makeplay records the source's identity in
+`<output_dir>/.makeplay/<relative path>.json`: inode, size and modification time of the
 video and of each of its subtitle sidecars, plus the output path and any error. A video
 is up to date when its identity matches and the output exists. Otherwise it's redone,
 and an output under a different name from a previous run (`.mkv`, now `.mp4`) is removed.
@@ -48,7 +48,7 @@ simple, so it's safe inside FFmpeg filter graphs.
 ## Consequences
 
 - A second run over an unchanged library only reads metadata.
-- Deleting a state file, or the whole `.willplay` folder, forces a redo.
+- Deleting a state file, or the whole `.makeplay` folder, forces a redo.
 - Changing a profile's settings doesn't redo existing outputs yet; plan hashes in the
   state (ADR-0002's deduplication key) will cover that.
 - Outputs of videos removed from the library are left in place for now.

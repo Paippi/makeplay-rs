@@ -1,4 +1,4 @@
-# willplay configuration. Copy to willplay.toml and adjust.
+# makeplay configuration. Copy to makeplay.toml and adjust.
 
 # The video library. Searched recursively; hidden folders and output folders are skipped.
 # ~ is your home folder.

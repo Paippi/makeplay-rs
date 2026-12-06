@@ -6,7 +6,7 @@
 ## Context
 
 canplay reports what a device can't play and which streams need re-encoding
-(canplay ADR-0010). willplay must turn that into a concrete encode that the device
+(canplay ADR-0010). makeplay must turn that into a concrete encode that the device
 reliably plays, with good quality and no wasted work. Device tests showed that the
 details matter: a Raspberry Pi 3 shows a corrupted picture for H.264 files using more
 reference frames than its level allows, even though such files are otherwise valid.

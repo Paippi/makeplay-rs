@@ -1,11 +1,11 @@
-//! Human-readable descriptions of decisions, for `willplay plan`.
+//! Human-readable descriptions of decisions, for `makeplay plan`.
 
 use crate::analyze::{Analysis, VideoAnalysis};
 use canplay::Probe;
+use makeplay_plan::args::{Prepared, ffmpeg_args};
+use makeplay_plan::{AudioPlan, Burn, Decision, Plan, SubtitleRef, VideoPlan};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use willplay_plan::args::{Prepared, ffmpeg_args};
-use willplay_plan::{AudioPlan, Burn, Decision, Plan, SubtitleRef, VideoPlan};
 
 /// Describe a video's decisions, with paths shown relative to `library`.
 pub fn describe(v: &VideoAnalysis, library: &Path, commands: bool) -> String {
@@ -156,8 +156,8 @@ fn placeholder_prepared(plan: &Plan, video: &Path) -> Prepared {
         None => None,
     };
     Prepared {
-        burn_file: burn.then(|| PathBuf::from("/tmp/willplay/subtitles.ass")),
-        fonts_dir: burn.then(|| PathBuf::from("/tmp/willplay/fonts")),
+        burn_file: burn.then(|| PathBuf::from("/tmp/makeplay/subtitles.ass")),
+        fonts_dir: burn.then(|| PathBuf::from("/tmp/makeplay/fonts")),
         sidecar,
     }
 }

@@ -1,21 +1,21 @@
-# willplay
+# makeplay
 
 Keep a video library playable on your devices. For every video and every device you
-configure, willplay asks [canplay](https://github.com/Paippi/canplay-rs) whether the device
+configure, makeplay asks [canplay](https://github.com/Paippi/canplay-rs) whether the device
 plays it as it is. Videos that play are linked into the device's folder; the rest are
 converted with FFmpeg, re-encoding only what needs it, with the right audio track and
 subtitles.
 
-**Status:** early. `willplay plan` shows what would be done and `willplay run` does it;
+**Status:** early. `makeplay plan` shows what would be done and `makeplay run` does it;
 watching the library for new files is next.
 
 ## Try it
 
 ```
-cp willplay.example.toml willplay.toml   # set library and profiles
-cargo run --release -p willplay -- plan                  # what would be done
-cargo run --release -p willplay -- plan --commands movie.mkv
-cargo run --release -p willplay -- run                   # do it
+cp makeplay.example.toml makeplay.toml   # set library and profiles
+cargo run --release -p makeplay -- plan                  # what would be done
+cargo run --release -p makeplay -- plan --commands movie.mkv
+cargo run --release -p makeplay -- run                   # do it
 ```
 
 `run` links videos that play as they are and converts the rest, one at a time. Running it
@@ -37,7 +37,7 @@ Needs `ffmpeg` and `ffprobe` on the `PATH`. Linux (or another Unix).
 
 ## Layout
 
-- `crates/willplay-plan`: decides how to convert a video, from canplay's results; pure
+- `crates/makeplay-plan`: decides how to convert a video, from canplay's results; pure
   and fully tested.
-- `crates/willplay`: the program: configuration, library scanning, and running.
+- `crates/makeplay`: the program: configuration, library scanning, and running.
 - `docs/adr`: architecture decision records.

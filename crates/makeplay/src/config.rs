@@ -25,10 +25,10 @@
 
 use canplay::profile::{Bitrate, DeviceProfile};
 use canplay::{AudioPreference, CheckOptions, SelectOptions, SubtitleVariant};
+use makeplay_plan::{OutputContainer, Prefer, Settings};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use willplay_plan::{OutputContainer, Prefer, Settings};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -376,7 +376,7 @@ mod tests {
     #[test]
     fn example_config_is_valid() {
         let c = Config::parse(
-            include_str!("../../../willplay.example.toml"),
+            include_str!("../../../makeplay.example.toml"),
             Path::new("/"),
         )
         .unwrap();

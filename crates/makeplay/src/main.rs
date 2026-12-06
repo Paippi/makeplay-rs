@@ -1,18 +1,18 @@
 use clap::{Parser, Subcommand};
+use makeplay::analyze::analyze;
+use makeplay::config::Config;
+use makeplay::run::{Outcome, RunOptions, run_video};
+use makeplay::{library, report};
+use makeplay_plan::Decision;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use willplay::analyze::analyze;
-use willplay::config::Config;
-use willplay::run::{Outcome, RunOptions, run_video};
-use willplay::{library, report};
-use willplay_plan::Decision;
 
 /// Keep a video library playable on your devices: link what plays, convert what doesn't.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
     /// Configuration file.
-    #[arg(short, long, env = "WILLPLAY_CONFIG", default_value = "willplay.toml")]
+    #[arg(short, long, env = "MAKEPLAY_CONFIG", default_value = "makeplay.toml")]
     config: PathBuf,
     #[command(subcommand)]
     command: Command,

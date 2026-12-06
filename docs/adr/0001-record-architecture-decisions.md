@@ -5,7 +5,7 @@
 
 ## Context
 
-willplay makes many judgement calls about how to convert video, and its sister project
+makeplay makes many judgement calls about how to convert video, and its sister project
 [canplay](https://github.com/Paippi/canplay-rs) already records its decisions as ADRs.
 
 ## Decision
@@ -14,7 +14,7 @@ Architectural decisions are recorded in `docs/adr/`, one Markdown file per decis
 following [`template.md`](template.md), in the same way as canplay. A decision is
 recorded when it affects behaviour users rely on, the structure of the code, or when it
 was a real choice between alternatives. Decisions about media analysis itself belong in
-canplay's records; willplay's records reference them.
+canplay's records; makeplay's records reference them.
 
 ## Consequences
 

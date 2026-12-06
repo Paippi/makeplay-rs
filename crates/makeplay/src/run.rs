@@ -1,6 +1,6 @@
 //! Carrying out decisions: linking, converting, and remembering what's done.
 //!
-//! Each profile keeps a small state file per video in `<output_dir>/.willplay/`, recording
+//! Each profile keeps a small state file per video in `<output_dir>/.makeplay/`, recording
 //! the source it was made from (inode, size, modification time, and its subtitle sidecars),
 //! the output and whether it failed. A video is redone only when that identity changes, so
 //! replacing a file (even with rsync, which keeps the old modification time) or adding a
@@ -10,14 +10,14 @@ use crate::analyze::{Analysis, VideoAnalysis, analyze};
 use crate::config::{Config, Profile};
 use crate::library;
 use canplay::find_sidecars;
+use makeplay_plan::args::{Prepared, ffmpeg_args};
+use makeplay_plan::{Burn, Decision, Plan, SubtitleRef, VideoPlan};
 use serde::{Deserialize, Serialize};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
-use willplay_plan::args::{Prepared, ffmpeg_args};
-use willplay_plan::{Burn, Decision, Plan, SubtitleRef, VideoPlan};
 
 /// What happened for one profile.
 #[derive(Debug, Clone, PartialEq)]
@@ -85,7 +85,7 @@ fn state_path(config: &Config, profile: &Profile, video: &Path) -> PathBuf {
     let rel = video.strip_prefix(&config.library).unwrap_or(video);
     let mut name = rel.as_os_str().to_owned();
     name.push(".json");
-    profile.output_dir.join(".willplay").join(name)
+    profile.output_dir.join(".makeplay").join(name)
 }
 
 fn load_state(path: &Path) -> Option<State> {
@@ -326,7 +326,7 @@ impl TempDir {
     fn new() -> std::io::Result<Self> {
         static COUNTER: AtomicU32 = AtomicU32::new(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("willplay-{}-{n}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("makeplay-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path)?;
         Ok(Self(path))

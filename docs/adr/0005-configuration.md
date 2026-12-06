@@ -11,7 +11,7 @@ files are encoded. canplay separates device capabilities from preferences
 
 ## Decision
 
-One TOML file, `willplay.toml` by default (or `--config`, or `WILLPLAY_CONFIG`), with the
+One TOML file, `makeplay.toml` by default (or `--config`, or `MAKEPLAY_CONFIG`), with the
 library path and named **profiles**. Each profile has:
 
 - `device`: a canplay catalog id (`"raspberry-pi-3"`), `{ file = "device.toml" }`, or an

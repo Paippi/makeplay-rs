@@ -1,12 +1,12 @@
-//! End-to-end: generate a small library with ffmpeg, run willplay on it, and check the
+//! End-to-end: generate a small library with ffmpeg, run makeplay on it, and check the
 //! outputs. Skipped when ffmpeg isn't installed.
 
 use canplay::Probe;
+use makeplay::config::Config;
+use makeplay::run::{Outcome, RunOptions, run_video};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use willplay::config::Config;
-use willplay::run::{Outcome, RunOptions, run_video};
 
 /// A small device: H.264 up to 640x480 at 30 fps, AAC audio, no soft subtitles.
 const CONFIG: &str = r#"
@@ -36,7 +36,7 @@ fn has_ffmpeg() -> bool {
 }
 
 fn library() -> PathBuf {
-    let root = std::env::temp_dir().join(format!("willplay-run-test-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("makeplay-run-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(root.join("shows")).unwrap();
     let src = "-f lavfi -i testsrc2=s=320x240:r=25:d=1 -f lavfi -i sine=d=1";
@@ -157,10 +157,10 @@ fn failures_are_remembered() {
     if !has_ffmpeg() {
         return;
     }
-    let root = std::env::temp_dir().join(format!("willplay-fail-test-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("makeplay-fail-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
-    // AC-3 audio on a device whose only audio codec willplay can't encode: can't convert
+    // AC-3 audio on a device whose only audio codec makeplay can't encode: can't convert
     ffmpeg(&format!(
         "-f lavfi -i testsrc2=s=320x240:r=25:d=1 -f lavfi -i sine=d=1 -c:v libx264 -pix_fmt yuv420p -c:a ac3 {}",
         root.join("a.mkv").display()

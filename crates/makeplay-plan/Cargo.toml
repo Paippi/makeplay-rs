@@ -1,5 +1,5 @@
 [package]
-name = "willplay-plan"
+name = "makeplay-plan"
 description = "Turn canplay's compatibility reports into FFmpeg conversion plans"
 version.workspace = true
 edition.workspace = true

@@ -1,4 +1,4 @@
-//! # willplay-plan
+//! # makeplay-plan
 //!
 //! Turn canplay's answer ("can this device play this file, and if not, why not?") into a
 //! concrete plan: link the file as it is, or run FFmpeg with exactly these streams, codecs,
@@ -7,7 +7,7 @@
 //!
 //! ```no_run
 //! # fn demo(probe: &canplay::Probe, selection: &canplay::Selection, device: &canplay::profile::DeviceProfile) {
-//! use willplay_plan::{Decision, Settings, plan};
+//! use makeplay_plan::{Decision, Settings, plan};
 //!
 //! let report = canplay::check(probe, selection, device, &Default::default());
 //! match plan(probe, selection, &report, device, &Settings::default()) {
@@ -82,7 +82,7 @@ pub enum Decision {
     Convert(Plan),
 }
 
-/// Containers willplay writes.
+/// Containers makeplay writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OutputContainer {
     Mp4,
@@ -185,11 +185,11 @@ pub struct SubtitlePlan {
 pub enum PlanError {
     #[error("the file has no usable video stream")]
     NoVideo,
-    #[error("the device supports no codec willplay can encode (only H.264 for now)")]
+    #[error("the device supports no codec makeplay can encode (only H.264 for now)")]
     NoVideoTarget,
-    #[error("the device supports no audio codec willplay can encode (AAC, AC-3 or MP3)")]
+    #[error("the device supports no audio codec makeplay can encode (AAC, AC-3 or MP3)")]
     NoAudioTarget,
-    #[error("the device supports neither MP4 nor Matroska, the containers willplay writes")]
+    #[error("the device supports neither MP4 nor Matroska, the containers makeplay writes")]
     NoContainer,
 }
 
