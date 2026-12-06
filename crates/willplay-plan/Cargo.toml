@@ -1,0 +1,16 @@
+[package]
+name = "willplay-plan"
+description = "Turn canplay's compatibility reports into FFmpeg conversion plans"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+canplay.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+canplay = { workspace = true, features = ["catalog"] }
+serde_json.workspace = true
