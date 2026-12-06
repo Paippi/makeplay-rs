@@ -13,10 +13,11 @@
 //! Any failure leaves the original and the sidecar untouched.
 
 use crate::analyze::{Analysis, VideoAnalysis};
-use canplay::check::{Problem, Verdict};
+use canplay::SubtitleSource;
+use canplay::check::{Problem, SubtitleAction, Verdict};
 use canplay::profile::SubtitleCodec;
 use canplay::{Probe, StreamKind};
-use makeplay_plan::{Decision, SubtitlePlan, SubtitleRef};
+use makeplay_plan::{SubtitlePlan, SubtitleRef};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -33,36 +34,42 @@ fn container(video: &Path) -> Option<&'static str> {
 /// The sidecar to embed, if this profile wants embedding and a sidecar is the only reason
 /// the video isn't linked.
 pub fn embeddable(v: &VideoAnalysis, a: &Analysis) -> Option<SubtitlePlan> {
-    if !a.profile.embed_into_original || a.report.verdict != Verdict::Remux {
+    if !a.profile.embed_into_original {
         return None;
     }
-    if !a
-        .report
-        .issues
-        .iter()
-        .all(|i| matches!(i.problem, Problem::SubtitleExternal { .. }))
-    {
-        return None;
-    }
-    let Ok(Decision::Convert(plan)) = &a.decision else {
+    let pick = a.selection.subtitle.as_ref()?;
+    let SubtitleSource::External { file_name, format } = &pick.source else {
         return None;
     };
-    let sub = plan
-        .subtitle
-        .as_ref()
-        .filter(|s| matches!(s.source, SubtitleRef::External { .. }))?;
-    // After embedding, the device must still show the track as it ends up in the original.
-    match container(&v.video)? {
-        "mov_text"
-            if !a
-                .profile
-                .device
-                .supports_soft_subtitle(SubtitleCodec::MovText) =>
-        {
-            None
-        }
-        _ => Some(sub.clone()),
+    // The subtitle file must be the only reason the video isn't used as it is: either it
+    // would be muxed in (remux), or the player would load it from next to the video.
+    let only_subtitle = match a.report.verdict {
+        Verdict::Compatible => a.report.subtitle == SubtitleAction::Sidecar,
+        Verdict::Remux => a
+            .report
+            .issues
+            .iter()
+            .all(|i| matches!(i.problem, Problem::SubtitleExternal { .. })),
+        Verdict::Transcode => false,
+    };
+    if !only_subtitle {
+        return None;
     }
+    // After embedding, the device must show the track as it ends up in the original.
+    let shown_as = match container(&v.video)? {
+        "mov_text" => SubtitleCodec::MovText,
+        _ => SubtitleCodec::from_ffprobe(format)?,
+    };
+    if !a.profile.device.supports_soft_subtitle(shown_as) {
+        return None;
+    }
+    Some(SubtitlePlan {
+        source: SubtitleRef::External {
+            file_name: file_name.clone(),
+        },
+        convert_to: None,
+        language: pick.language.clone(),
+    })
 }
 
 /// Embed `sub` (an external sidecar) into the original video, then delete the sidecar.
