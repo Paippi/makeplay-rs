@@ -4,10 +4,17 @@ use canplay::{CheckOptions, SelectOptions, check, find_sidecars, select};
 use std::path::Path;
 
 fn pi3() -> DeviceProfile {
-    canplay::catalog::get("raspberry-pi-3")
+    canplay::catalog::get("raspberry-pi-3+kodi")
         .unwrap()
         .profile
         .clone()
+}
+
+/// The Pi 3 with a player that doesn't load subtitle files, so they're muxed in.
+fn no_sidecars() -> DeviceProfile {
+    let mut d = pi3();
+    d.subtitles.sidecars.clear();
+    d
 }
 
 /// The Pi 3 without soft subtitle support, so subtitles get burned in.
@@ -340,7 +347,7 @@ fn external_soft_subtitles() {
         ],
     );
     let cars = find_sidecars("in.mp4", ["in.en.srt"]);
-    let plan = convert(decide(&p, &pi3(), &cars));
+    let plan = convert(decide(&p, &no_sidecars(), &cars));
     assert_eq!(plan.video, VideoPlan::Copy { index: 0 });
     let s = plan.subtitle.as_ref().unwrap();
     assert_eq!(
@@ -423,4 +430,37 @@ fn subtitle_only_changes_keep_the_key() {
         e.crf = 23;
     }
     assert_ne!(other.key_without_subtitles(), after.key_without_subtitles());
+}
+
+#[test]
+fn loadable_subtitle_files_keep_the_link() {
+    // Kodi loads Movie.en.srt by itself: a compatible video stays a link
+    let p = probe(
+        "mov,mp4",
+        8_000_000,
+        &[
+            &h264(""),
+            &audio(1, "aac", 2, r#","disposition":{"default":1}"#),
+        ],
+    );
+    let cars = find_sidecars("in.mp4", ["in.en.srt"]);
+    assert_eq!(decide(&p, &pi3(), &cars), Decision::Link);
+
+    // a video that needs converting gets the subtitle inside its output
+    let hevc = probe(
+        "matroska,webm",
+        8_000_000,
+        &[&h264(r#","codec_name":"hevc""#), &audio(1, "aac", 2, "")],
+    );
+    let plan = convert(decide(
+        &hevc,
+        &pi3(),
+        &find_sidecars("in.mkv", ["in.en.srt"]),
+    ));
+    assert_eq!(
+        plan.subtitle.unwrap().source,
+        SubtitleRef::External {
+            file_name: "in.en.srt".into()
+        }
+    );
 }

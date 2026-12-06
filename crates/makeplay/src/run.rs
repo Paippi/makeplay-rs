@@ -14,6 +14,8 @@ use crate::analyze::{Analysis, VideoAnalysis, analyze};
 use crate::config::{Config, Profile};
 use crate::embed;
 use crate::library;
+use canplay::SubtitleSource;
+use canplay::check::SubtitleAction;
 use canplay::find_sidecars;
 use makeplay_plan::args::{Prepared, ffmpeg_args, subtitle_update_args};
 use makeplay_plan::{Burn, Decision, Plan, SubtitleRef, VideoPlan};
@@ -32,6 +34,11 @@ pub enum Outcome {
     /// Failed before, and the source hasn't changed (use `--retry-failed`).
     FailedBefore(String),
     Linked(PathBuf),
+    /// Linked, with its subtitle file linked next to it for the player to load.
+    LinkedWithSubtitles {
+        output: PathBuf,
+        subtitles: PathBuf,
+    },
     Converted {
         output: PathBuf,
         elapsed: Duration,
@@ -104,6 +111,9 @@ struct State {
     /// `Plan::key_without_subtitles` of the conversion that made the output.
     #[serde(default)]
     plan_key: Option<String>,
+    /// A subtitle file linked next to the output.
+    #[serde(default)]
+    subtitles: Option<PathBuf>,
 }
 
 fn state_path(config: &Config, profile: &Profile, video: &Path) -> PathBuf {
@@ -164,8 +174,11 @@ fn run<'a>(
                 Some(State {
                     error: None,
                     output: Some(o),
+                    subtitles,
                     ..
-                }) if o.exists() => Some(Outcome::UpToDate),
+                }) if o.exists() && subtitles.as_deref().is_none_or(Path::exists) => {
+                    Some(Outcome::UpToDate)
+                }
                 _ => None,
             };
             (p.name.as_str(), done)
@@ -224,6 +237,7 @@ fn run<'a>(
         let subtitles_only = previous
             .as_ref()
             .is_some_and(|p| subtitles_only_change(p, &id, &a.output, plan_key.as_deref()));
+        let old_subtitles = previous.as_ref().and_then(|s| s.subtitles.clone());
         if let Some(old) = previous.and_then(|s| s.output) {
             // A previous output under another name (e.g. .mkv, now .mp4) would be stale.
             if old != a.output {
@@ -236,9 +250,13 @@ fn run<'a>(
         let result = match &a.decision {
             _ if failed_embed.is_some() => Err(failed_embed.cloned().unwrap_or_default()),
             Err(e) => Err(e.to_string()),
-            Ok(Decision::Link) => {
-                link(video, &a.output).map(|()| Outcome::Linked(a.output.clone()))
-            }
+            Ok(Decision::Link) => link_with_subtitles(video, a).map(|subs| match subs {
+                Some(subtitles) => Outcome::LinkedWithSubtitles {
+                    output: a.output.clone(),
+                    subtitles,
+                },
+                None => Outcome::Linked(a.output.clone()),
+            }),
             Ok(Decision::Convert(plan)) if subtitles_only && !plan.burns_subtitles() => {
                 let started = Instant::now();
                 update_subtitles(&analysis, plan, &a.output).map(|()| Outcome::SubtitlesUpdated {
@@ -255,6 +273,15 @@ fn run<'a>(
                 })
             }
         };
+        let subtitles = match &result {
+            Ok(Outcome::LinkedWithSubtitles { subtitles, .. }) => Some(subtitles.clone()),
+            _ => None,
+        };
+        // A subtitle file linked before but no longer wanted (removed, renamed, or now
+        // inside a converted output) goes too.
+        if let Some(old) = old_subtitles.filter(|o| Some(o) != subtitles.as_ref()) {
+            let _ = std::fs::remove_file(old);
+        }
         let (state, done) = match result {
             Ok(o) => (
                 State {
@@ -262,6 +289,7 @@ fn run<'a>(
                     output: Some(a.output.clone()),
                     error: None,
                     plan_key,
+                    subtitles,
                 },
                 o,
             ),
@@ -271,6 +299,7 @@ fn run<'a>(
                     output: None,
                     error: Some(e.clone()),
                     plan_key: None,
+                    subtitles: None,
                 },
                 Outcome::Failed(e),
             ),
@@ -349,27 +378,29 @@ pub fn adopt_video<'a>(
         let plays_as_is = analysis
             .as_ref()
             .map(|a| &a.profiles[i])
-            .filter(|a| matches!(a.decision, Ok(Decision::Link)))
-            .map(|a| a.output.clone());
+            .filter(|a| matches!(a.decision, Ok(Decision::Link)));
 
-        let save = |output: &Path| {
+        let save = |output: &Path, subtitles: Option<PathBuf>| {
             let state = State {
                 source: id.clone(),
                 output: Some(output.to_path_buf()),
                 error: None,
                 plan_key: None,
+                subtitles,
             };
             save_state(&state_file, &state)
                 .map_err(|e| format!("can't save state {}: {e}", state_file.display()))
         };
         let result = match (plays_as_is, existing.first()) {
             (_, None) => Adopted::NoOutput,
-            (Some(target), Some(_)) => {
+            (Some(la), Some(_)) => {
+                let target = la.output.clone();
                 if same_file(video, &target) && existing.len() == 1 {
                     if recorded {
                         Adopted::AlreadyRecorded
                     } else {
-                        save(&target)?;
+                        let subtitles = link_with_subtitles(video, la)?;
+                        save(&target, subtitles)?;
                         Adopted::Adopted(target)
                     }
                 } else {
@@ -378,12 +409,12 @@ pub fn adopt_video<'a>(
                         .into_iter()
                         .filter(|p| !same_file(video, p))
                         .collect();
-                    link(video, &target)?;
+                    let subtitles = link_with_subtitles(video, la)?;
                     for p in replaced.iter().filter(|p| **p != target) {
                         std::fs::remove_file(p)
                             .map_err(|e| format!("can't remove {}: {e}", p.display()))?;
                     }
-                    save(&target)?;
+                    save(&target, subtitles)?;
                     Adopted::Relinked {
                         output: target,
                         replaced,
@@ -392,7 +423,7 @@ pub fn adopt_video<'a>(
             }
             (None, Some(_)) if recorded => Adopted::AlreadyRecorded,
             (None, Some(found)) => {
-                save(found)?;
+                save(found, None)?;
                 Adopted::Adopted(found.clone())
             }
         };
@@ -454,6 +485,37 @@ fn update_subtitles(v: &VideoAnalysis, plan: &Plan, output: &Path) -> Result<(),
             last_lines(&out.stderr)
         ))
     }
+}
+
+/// Link the video at its output, and when the player loads the selected subtitle file by
+/// itself, link that file next to the output under the matching name
+/// (`Movie.en.srt` beside `Movie.mkv`). Returns the subtitle link, if any.
+fn link_with_subtitles(video: &Path, a: &Analysis) -> Result<Option<PathBuf>, String> {
+    link(video, &a.output)?;
+    let Some(SubtitleSource::External { file_name, .. }) = a
+        .selection
+        .subtitle
+        .as_ref()
+        .map(|s| &s.source)
+        .filter(|_| a.report.subtitle == SubtitleAction::Sidecar)
+    else {
+        return Ok(None);
+    };
+    // Keep the part after the video's name: "Movie.en.srt" -> ".en.srt"
+    let stem = video
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    let suffix = file_name.strip_prefix(stem).unwrap_or(file_name);
+    let out_stem = a
+        .output
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    let target = a.output.with_file_name(format!("{out_stem}{suffix}"));
+    let source = video.parent().unwrap_or(Path::new(".")).join(file_name);
+    link(&source, &target)?;
+    Ok(Some(target))
 }
 
 /// Hard link `source` at `output`, replacing whatever is there. Falls back to a relative

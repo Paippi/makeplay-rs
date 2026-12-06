@@ -7,7 +7,7 @@ library = "~/Videos"
 # One profile per device. Videos the device plays as they are get linked into output_dir;
 # the rest are converted into it, keeping the library's folder structure.
 [profiles.livingroom]
-device = "raspberry-pi-3"   # catalog id, { file = "device.toml" }, or an inline profile
+device = "raspberry-pi-3+kodi"   # catalog id, { file = "device.toml" }, or an inline profile
 output_dir = "rp3"          # relative to the library, or absolute
 
 [profiles.livingroom.audio]
@@ -19,8 +19,10 @@ variants = ["full", "sdh", "forced"]  # acceptable kinds, in order of preference
 burn = false                          # true: always burn in, even if the player could show them
 prefer_external = true                # a Movie.en.srt beats an embedded track of the same kind
 embed_into_original = false           # true: when a Movie.en.srt is all that keeps a video from
-                                      # being linked, put it into the original video and delete
-                                      # it, so the output stays a link (changes your library files)
+                                      # being used as it is, put it into the original video and
+                                      # delete it (changes your library files). Otherwise it's
+                                      # linked next to the output if the player loads such files
+                                      # (Kodi does), or muxed into a copy if not.
 
 [profiles.livingroom.encode]
 crf = 19                    # lower = better quality, bigger files

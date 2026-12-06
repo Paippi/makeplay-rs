@@ -272,7 +272,7 @@ mod tests {
             std::fs::write(p, b"").unwrap();
         }
         let config = Config::parse(
-            "library = \".\"\n[profiles.p]\ndevice = \"raspberry-pi-3\"\noutput_dir = \"rp3\"",
+            "library = \".\"\n[profiles.p]\ndevice = \"raspberry-pi-3+kodi\"\noutput_dir = \"rp3\"",
             &root,
         )
         .unwrap();

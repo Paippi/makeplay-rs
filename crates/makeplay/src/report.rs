@@ -1,7 +1,8 @@
 //! Human-readable descriptions of decisions, for `makeplay plan`.
 
 use crate::analyze::{Analysis, VideoAnalysis};
-use canplay::Probe;
+use canplay::check::SubtitleAction;
+use canplay::{Probe, SubtitleSource};
 use makeplay_plan::args::{Prepared, ffmpeg_args};
 use makeplay_plan::{AudioPlan, Burn, Decision, Plan, SubtitleRef, VideoPlan};
 use std::fmt::Write as _;
@@ -29,7 +30,20 @@ fn describe_profile(
     let plan = match &a.decision {
         Err(e) => return writeln!(s, "{head}: can't convert: {e}").unwrap(),
         Ok(Decision::Link) => {
-            return writeln!(s, "{head}: plays as it is -> link {}", rel(&a.output)).unwrap();
+            let subtitles = match a.selection.subtitle.as_ref().map(|p| &p.source) {
+                Some(SubtitleSource::External { file_name, .. })
+                    if a.report.subtitle == SubtitleAction::Sidecar =>
+                {
+                    format!(", with {file_name} next to it")
+                }
+                _ => String::new(),
+            };
+            return writeln!(
+                s,
+                "{head}: plays as it is -> link {}{subtitles}",
+                rel(&a.output)
+            )
+            .unwrap();
         }
         Ok(Decision::Convert(p)) => p,
     };

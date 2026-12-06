@@ -4,7 +4,7 @@
 //! library = "~/Videos"         # ~ is your home folder
 //!
 //! [profiles.livingroom]
-//! device = "raspberry-pi-3"      # catalog id, { file = "my-device.toml" } or an inline profile
+//! device = "raspberry-pi-3+kodi"      # catalog id, { file = "my-device.toml" } or an inline profile
 //! output_dir = "rp3"             # relative to the library, or absolute
 //!
 //! [profiles.livingroom.audio]
@@ -71,7 +71,7 @@ struct RawProfile {
     encode: EncodeConfig,
 }
 
-/// `"raspberry-pi-3"`, `{ file = "device.toml" }`, or a full device profile table.
+/// `"raspberry-pi-3+kodi"`, `{ file = "device.toml" }`, or a full device profile table.
 #[derive(Debug)]
 enum DeviceRef {
     Catalog(String),
@@ -327,7 +327,7 @@ mod tests {
             r#"
             library = "/videos"
             [profiles.livingroom]
-            device = "raspberry-pi-3"
+            device = "raspberry-pi-3+kodi"
             output_dir = "rp3"
             audio = { language = "fi" }
             subtitles = { languages = ["en"], variants = ["sdh", "full"], burn = true }
@@ -366,7 +366,7 @@ mod tests {
     fn home_is_expanded() {
         let home = PathBuf::from(std::env::var_os("HOME").unwrap());
         let c = Config::parse(
-            "library = \"~/Videos\"\n[profiles.p]\ndevice = \"raspberry-pi-3\"\noutput_dir = \"~/out\"",
+            "library = \"~/Videos\"\n[profiles.p]\ndevice = \"raspberry-pi-3+kodi\"\noutput_dir = \"~/out\"",
             Path::new("/etc"),
         )
         .unwrap();
@@ -386,7 +386,7 @@ mod tests {
             Path::new("/"),
         )
         .unwrap();
-        assert_eq!(c.profiles[0].device_label, "raspberry-pi-3");
+        assert_eq!(c.profiles[0].device_label, "raspberry-pi-3+kodi");
         assert!(!c.profiles[0].check.burn_subtitles);
         assert!(!c.profiles[0].embed_into_original);
     }
@@ -403,19 +403,19 @@ mod tests {
         };
         assert!(err("device = \"raspberry-pi-9\"").contains("unknown device"));
         assert!(
-            err("device = \"raspberry-pi-3\"\nencode = { crf = 19, presett = \"slow\" }")
+            err("device = \"raspberry-pi-3+kodi\"\nencode = { crf = 19, presett = \"slow\" }")
                 .contains("presett")
         );
         assert!(
-            err("device = \"raspberry-pi-3\"\nsubtitles = { variants = [\"cc\"] }")
+            err("device = \"raspberry-pi-3+kodi\"\nsubtitles = { variants = [\"cc\"] }")
                 .contains("subtitle variant")
         );
         assert!(
             err("device = { containers = [\"mp4\"], video = [{ codec = \"h266\" }], audio = [] }")
                 .contains("h266")
         );
-        let dup = "library = \"/v\"\n[profiles.a]\ndevice = \"raspberry-pi-3\"\noutput_dir = \"o\"\n\
-                   [profiles.b]\ndevice = \"raspberry-pi-3\"\noutput_dir = \"o\"";
+        let dup = "library = \"/v\"\n[profiles.a]\ndevice = \"raspberry-pi-3+kodi\"\noutput_dir = \"o\"\n\
+                   [profiles.b]\ndevice = \"raspberry-pi-3+kodi\"\noutput_dir = \"o\"";
         assert!(
             Config::parse(dup, Path::new("/"))
                 .unwrap_err()

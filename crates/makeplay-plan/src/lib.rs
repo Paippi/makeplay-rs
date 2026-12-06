@@ -237,7 +237,7 @@ pub fn plan(
     let mut container = preferred_container(device, settings)?;
     let mut burn = report.subtitle == SubtitleAction::Burn;
     let mut soft = None;
-    if let (Some(pick), SubtitleAction::Soft | SubtitleAction::AsIs) =
+    if let (Some(pick), SubtitleAction::Soft | SubtitleAction::AsIs | SubtitleAction::Sidecar) =
         (&selection.subtitle, report.subtitle)
     {
         let (source, format, kind) = match &pick.source {

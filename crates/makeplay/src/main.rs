@@ -170,6 +170,9 @@ fn process(config: &Config, opts: RunOptions, files: &[PathBuf]) -> (usize, usiz
                     continue;
                 }
                 Outcome::Linked(o) => format!("linked -> {}", rel(o)),
+                Outcome::LinkedWithSubtitles { output, subtitles } => {
+                    format!("linked -> {}, with {}", rel(output), rel(subtitles))
+                }
                 Outcome::Converted { output, elapsed } => {
                     format!("converted in {} -> {}", duration(*elapsed), rel(output))
                 }

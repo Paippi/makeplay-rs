@@ -14,7 +14,7 @@ files are encoded. canplay separates device capabilities from preferences
 One TOML file, `makeplay.toml` by default (or `--config`, or `MAKEPLAY_CONFIG`), with the
 library path and named **profiles**. Each profile has:
 
-- `device`: a canplay catalog id (`"raspberry-pi-3"`), `{ file = "device.toml" }`, or an
+- `device`: a canplay catalog id (`"raspberry-pi-3+kodi"`), `{ file = "device.toml" }`, or an
   inline device profile,
 - `output_dir`: relative to the library or absolute; profiles may not share one,
 - `audio`: an optional preferred `language`, else the original-language track,

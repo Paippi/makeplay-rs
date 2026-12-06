@@ -506,3 +506,91 @@ fn embedding_subtitles_into_originals() {
     assert!(leftovers.is_empty(), "{leftovers:?}");
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn subtitle_files_are_linked_next_to_links() {
+    if !has_ffmpeg() {
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("makeplay-sidecar-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let small = "-f lavfi -i testsrc2=s=320x240:r=25:d=1 -f lavfi -i sine=d=1 -c:v libx264 -profile:v baseline -pix_fmt yuv420p -c:a aac";
+    for name in ["plays.mp4", "embed.mp4"] {
+        ffmpeg(&format!("{small} {}", root.join(name).display()));
+    }
+    ffmpeg(&format!(
+        "-f lavfi -i testsrc2=s=1280x720:r=25:d=1 -f lavfi -i sine=d=1 -c:v libx264 -pix_fmt yuv420p -c:a aac {}",
+        root.join("big.mkv").display()
+    ));
+    let srt = "1\n00:00:00,000 --> 00:00:01,000\nHello\n";
+    for name in ["plays.en.srt", "embed.en.srt", "big.en.srt"] {
+        std::fs::write(root.join(name), srt).unwrap();
+    }
+    // a player that loads .srt files next to the video
+    let device = CONFIG.replace(
+        r#"audio = [{ codec = "aac", max_channels = 2 }] }"#,
+        r#"audio = [{ codec = "aac", max_channels = 2 }], subtitles = { soft = ["subrip", "mov_text"], sidecars = ["subrip"] } }"#,
+    );
+    let config = Config::parse(&device, &root).unwrap();
+    let run = |c: &Config, name: &str| {
+        run_video(c, &root.join(name), RunOptions::default(), |_| {})
+            .unwrap()
+            .remove(0)
+            .1
+    };
+    let inode = |p: &str| std::fs::metadata(root.join(p)).unwrap().ino();
+
+    // the video and its subtitle file are both linked
+    assert_eq!(
+        run(&config, "plays.mp4"),
+        Outcome::LinkedWithSubtitles {
+            output: root.join("out/plays.mp4"),
+            subtitles: root.join("out/plays.en.srt")
+        }
+    );
+    assert_eq!(inode("out/plays.mp4"), inode("plays.mp4"));
+    assert_eq!(inode("out/plays.en.srt"), inode("plays.en.srt"));
+    assert_eq!(run(&config, "plays.mp4"), Outcome::UpToDate);
+
+    // a missing subtitle link is restored
+    std::fs::remove_file(root.join("out/plays.en.srt")).unwrap();
+    assert!(matches!(
+        run(&config, "plays.mp4"),
+        Outcome::LinkedWithSubtitles { .. }
+    ));
+
+    // removing the subtitle file removes its link
+    std::fs::remove_file(root.join("plays.en.srt")).unwrap();
+    assert_eq!(
+        run(&config, "plays.mp4"),
+        Outcome::Linked(root.join("out/plays.mp4"))
+    );
+    assert!(!root.join("out/plays.en.srt").exists());
+
+    // a video that needs converting gets the subtitle inside, not next to it
+    assert!(matches!(run(&config, "big.mkv"), Outcome::Converted { .. }));
+    assert!(
+        probe(&root.join("out/big.mp4"))
+            .streams
+            .iter()
+            .any(|s| s.codec_name.as_deref() == Some("mov_text"))
+    );
+    assert!(!root.join("out/big.en.srt").exists());
+
+    // with embed_into_original, embedding wins
+    let embedding = Config::parse(
+        &device.replace(
+            "subtitles = { languages = [\"en\"] }",
+            "subtitles = { languages = [\"en\"], embed_into_original = true }",
+        ),
+        &root,
+    )
+    .unwrap();
+    assert!(matches!(
+        run(&embedding, "embed.mp4"),
+        Outcome::Embedded { .. }
+    ));
+    assert!(!root.join("embed.en.srt").exists());
+    std::fs::remove_dir_all(&root).unwrap();
+}
