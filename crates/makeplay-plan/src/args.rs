@@ -127,6 +127,80 @@ pub fn ffmpeg_args(
     Ok(a.0)
 }
 
+/// The FFmpeg arguments to replace the subtitle track of `previous`, an output made from
+/// a plan with the same [`Plan::key_without_subtitles`], with `plan`'s subtitle track (or
+/// none). Video and audio are copied from `previous`, so this takes seconds where the
+/// original conversion may have taken hours. An embedded subtitle comes from `source`.
+pub fn subtitle_update_args(
+    plan: &Plan,
+    previous: &Path,
+    source: &Path,
+    prepared: &Prepared,
+    output: &Path,
+) -> Result<Vec<OsString>, ArgsError> {
+    let mut a = Args::default();
+    a.push(["-hide_banner", "-nostdin", "-y", "-loglevel", "warning"]);
+    a.push(["-i"]).path(previous);
+    let sub_map = match plan.subtitle.as_ref().map(|s| &s.source) {
+        None => None,
+        Some(SubtitleRef::Embedded { index }) => {
+            a.push(["-i"]).path(source);
+            Some(format!("1:{index}"))
+        }
+        Some(SubtitleRef::External { .. }) => {
+            a.push(["-i"]).path(
+                prepared
+                    .sidecar
+                    .as_deref()
+                    .ok_or(ArgsError::Missing("the sidecar path"))?,
+            );
+            Some("1:0".to_owned())
+        }
+    };
+    a.push(["-map", "0:v:0", "-c:v", "copy"]);
+    if plan.audio.is_some() {
+        a.push([
+            "-map",
+            "0:a:0",
+            "-c:a",
+            "copy",
+            "-disposition:a:0",
+            "default",
+        ]);
+    }
+    match (&plan.subtitle, sub_map) {
+        (Some(s), Some(map)) => {
+            a.push(["-map"]).fmt(map);
+            a.push([
+                "-c:s",
+                s.convert_to.unwrap_or("copy"),
+                "-disposition:s:0",
+                "default",
+            ]);
+            if let Some(lang) = &s.language {
+                a.push(["-metadata:s:s:0"]).fmt(format!("language={lang}"));
+            }
+        }
+        _ => {
+            a.push(["-sn"]);
+        }
+    }
+    a.push(["-dn", "-max_muxing_queue_size", "1024"]);
+    if plan.container == OutputContainer::Mp4 {
+        a.push(["-movflags", "+faststart"]);
+    }
+    a.push([
+        "-f",
+        if plan.container == OutputContainer::Mp4 {
+            "mp4"
+        } else {
+            "matroska"
+        },
+    ]);
+    a.path(output);
+    Ok(a.0)
+}
+
 /// `[0:v]` -> optional fps -> optional burn-in -> optional scale -> 8-bit 4:2:0 -> `[vout]`
 fn filter_graph(v: &VideoEncode, prepared: &Prepared) -> Result<String, ArgsError> {
     let mut chain = Vec::new();

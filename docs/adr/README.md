@@ -14,3 +14,4 @@ record that supersedes the old one. Copy [`template.md`](template.md) to
 | [0005](0005-configuration.md) | Configuration: profiles of device, choices and encoding | Accepted |
 | [0006](0006-running-and-change-detection.md) | Running plans and detecting changes | Accepted |
 | [0007](0007-watch-mode.md) | Watch mode: settled events plus periodic rescans | Accepted |
+| [0008](0008-subtitle-only-updates.md) | Subtitle-only changes remux the previous output | Accepted |
