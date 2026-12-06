@@ -12,3 +12,4 @@ record that supersedes the old one. Copy [`template.md`](template.md) to
 | [0003](0003-output-layout.md) | One output folder per profile, mirroring the library | Accepted |
 | [0004](0004-encoding-decisions.md) | How conversions are encoded | Accepted |
 | [0005](0005-configuration.md) | Configuration: profiles of device, choices and encoding | Accepted |
+| [0006](0006-running-and-change-detection.md) | Running plans and detecting changes | Accepted |

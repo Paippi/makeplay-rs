@@ -326,6 +326,7 @@ dependencies = [
  "canplay",
  "clap",
  "serde",
+ "serde_json",
  "thiserror",
  "toml",
  "willplay-plan",

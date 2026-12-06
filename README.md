@@ -6,16 +6,22 @@ plays it as it is. Videos that play are linked into the device's folder; the res
 converted with FFmpeg, re-encoding only what needs it, with the right audio track and
 subtitles.
 
-**Status:** early. `willplay plan` shows what would be done; running conversions and
-watching the library are next.
+**Status:** early. `willplay plan` shows what would be done and `willplay run` does it;
+watching the library for new files is next.
 
 ## Try it
 
 ```
 cp willplay.example.toml willplay.toml   # set library and profiles
-cargo run --release -p willplay -- plan
+cargo run --release -p willplay -- plan                  # what would be done
 cargo run --release -p willplay -- plan --commands movie.mkv
+cargo run --release -p willplay -- run                   # do it
 ```
+
+`run` links videos that play as they are and converts the rest, one at a time. Running it
+again only handles videos that are new or changed since the last run (see
+`docs/adr/0006`). A video that fails isn't retried until it changes, or `--retry-failed`
+is given.
 
 ```
 movies/action60.mkv
@@ -27,7 +33,7 @@ movies/plays.mp4
   livingroom (raspberry-pi-3): plays as it is -> link rp3/movies/plays.mp4
 ```
 
-Needs `ffprobe` (and later `ffmpeg`) on the `PATH`.
+Needs `ffmpeg` and `ffprobe` on the `PATH`. Linux (or another Unix).
 
 ## Layout
 
