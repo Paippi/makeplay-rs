@@ -317,7 +317,12 @@ fn adopting_existing_outputs() {
     // an output made by an old script, with the mirrored path
     std::fs::write(root.join("out/shows/done.mp4"), b"made elsewhere").unwrap();
     let config = Config::parse(CONFIG, &root).unwrap();
-    let adopt = |name: &str| adopt_video(&config, &root.join(name)).unwrap().remove(0).1;
+    let adopt = |name: &str| {
+        adopt_video(&config, &root.join(name), false)
+            .unwrap()
+            .remove(0)
+            .1
+    };
     let run = |name: &str| {
         run_video(&config, &root.join(name), RunOptions::default(), |_| {})
             .unwrap()
@@ -339,5 +344,74 @@ fn adopting_existing_outputs() {
         b"made elsewhere"
     );
     assert!(matches!(run("shows/new.mkv"), Outcome::Converted { .. }));
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn relinking_replaces_copies() {
+    if !has_ffmpeg() {
+        return;
+    }
+    use makeplay::run::{Adopted, adopt_video};
+    let root = std::env::temp_dir().join(format!("makeplay-relink-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("out")).unwrap();
+    let small = "-f lavfi -i testsrc2=s=320x240:r=25:d=1 -f lavfi -i sine=d=1 -c:v libx264 -profile:v baseline -pix_fmt yuv420p -c:a aac";
+    // plays as it is, but an old script left a re-encoded copy under another extension
+    ffmpeg(&format!("{small} {}", root.join("plays.mkv").display()));
+    std::fs::write(root.join("out/plays.mp4"), b"re-encoded copy").unwrap();
+    // plays as it is, with a copy under its own name
+    ffmpeg(&format!("{small} {}", root.join("same.mp4").display()));
+    std::fs::write(root.join("out/same.mp4"), b"plain copy").unwrap();
+    // needs converting: its existing output is adopted, not touched
+    ffmpeg(&format!(
+        "-f lavfi -i testsrc2=s=1280x720:r=25:d=1 -f lavfi -i sine=d=1 -c:v libx264 -pix_fmt yuv420p -c:a aac {}",
+        root.join("big.mkv").display()
+    ));
+    std::fs::write(root.join("out/big.mp4"), b"converted earlier").unwrap();
+
+    let config = Config::parse(CONFIG, &root).unwrap();
+    let adopt = |name: &str| {
+        adopt_video(&config, &root.join(name), true)
+            .unwrap()
+            .remove(0)
+            .1
+    };
+    let inode = |p: &str| std::fs::metadata(root.join(p)).unwrap().ino();
+
+    assert_eq!(
+        adopt("plays.mkv"),
+        Adopted::Relinked {
+            output: root.join("out/plays.mkv"),
+            replaced: vec![root.join("out/plays.mp4")]
+        }
+    );
+    assert!(!root.join("out/plays.mp4").exists());
+    assert_eq!(inode("out/plays.mkv"), inode("plays.mkv"));
+
+    assert_eq!(
+        adopt("same.mp4"),
+        Adopted::Relinked {
+            output: root.join("out/same.mp4"),
+            replaced: vec![root.join("out/same.mp4")]
+        }
+    );
+    assert_eq!(inode("out/same.mp4"), inode("same.mp4"));
+
+    assert_eq!(adopt("big.mkv"), Adopted::Adopted(root.join("out/big.mp4")));
+    assert_eq!(
+        std::fs::read(root.join("out/big.mp4")).unwrap(),
+        b"converted earlier"
+    );
+
+    // nothing left to do
+    assert_eq!(adopt("plays.mkv"), Adopted::AlreadyRecorded);
+    for name in ["plays.mkv", "same.mp4", "big.mkv"] {
+        let r = run_video(&config, &root.join(name), RunOptions::default(), |_| {})
+            .unwrap()
+            .remove(0)
+            .1;
+        assert_eq!(r, Outcome::UpToDate, "{name}");
+    }
     std::fs::remove_dir_all(&root).unwrap();
 }

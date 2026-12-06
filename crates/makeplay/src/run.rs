@@ -237,18 +237,30 @@ pub enum Adopted {
     AlreadyRecorded,
     /// An existing output was recorded as up to date.
     Adopted(PathBuf),
-    /// No output exists; the video will be converted on the next run.
+    /// With `relink`: the video plays as it is, so the existing copies were replaced with
+    /// a hard link to the original.
+    Relinked {
+        output: PathBuf,
+        replaced: Vec<PathBuf>,
+    },
+    /// No output exists; the video will be handled on the next run.
     NoOutput,
 }
 
 /// Record outputs that already exist (made by another tool, such as a script makeplay
 /// replaces) as up to date, so they aren't converted again. An output counts if the
 /// video's mirrored path in the profile's output folder exists with the extension
-/// `mp4`, `mkv` or the video's own. Nothing is probed or converted; the record is the same
-/// as after a successful run, so later changes to the video are picked up as usual.
+/// `mp4`, `mkv` or the video's own. The record is the same as after a successful run, so
+/// later changes to the video are picked up as usual.
+///
+/// Without `relink`, nothing is probed or converted. With `relink`, each video is probed,
+/// and where the device plays it as it is, the existing outputs (typically re-encoded
+/// copies) are deleted and replaced with a hard link to the original, as `run` would have
+/// made. Only files at the video's mirrored output paths are touched.
 pub fn adopt_video<'a>(
     config: &'a Config,
     video: &Path,
+    relink: bool,
 ) -> Result<Vec<(&'a str, Adopted)>, String> {
     let id = SourceId::of(video).map_err(|e| format!("can't read {}: {e}", video.display()))?;
     let own = video
@@ -256,37 +268,90 @@ pub fn adopt_video<'a>(
         .and_then(|e| e.to_str())
         .unwrap_or("mkv")
         .to_owned();
-    let mut extensions = vec![own.as_str(), "mp4", "mkv"];
-    extensions.dedup();
+    let mut extensions = vec![own.as_str()];
+    for ext in ["mp4", "mkv"] {
+        if !extensions.contains(&ext) {
+            extensions.push(ext);
+        }
+    }
+    let analysis = if relink {
+        Some(analyze(config, video).map_err(|e| format!("can't probe: {e}"))?)
+    } else {
+        None
+    };
 
     let mut results = Vec::new();
-    for profile in &config.profiles {
+    for (i, profile) in config.profiles.iter().enumerate() {
         let state_file = state_path(config, profile, video);
         let recorded = load_state(&state_file).is_some_and(|s| {
             s.source == id && s.error.is_none() && s.output.as_deref().is_some_and(Path::exists)
         });
-        let found = extensions
+        let existing: Vec<PathBuf> = extensions
             .iter()
             .map(|ext| library::output_path(&config.library, &profile.output_dir, video, ext))
-            .find(|p| p.exists());
-        let result = match (recorded, found) {
-            (true, _) => Adopted::AlreadyRecorded,
-            (false, None) => Adopted::NoOutput,
-            (false, Some(output)) => {
-                let state = State {
-                    source: id.clone(),
-                    output: Some(output.clone()),
-                    error: None,
-                    plan_key: None,
-                };
-                save_state(&state_file, &state)
-                    .map_err(|e| format!("can't save state {}: {e}", state_file.display()))?;
-                Adopted::Adopted(output)
+            .filter(|p| p.exists())
+            .collect();
+        let plays_as_is = analysis
+            .as_ref()
+            .map(|a| &a.profiles[i])
+            .filter(|a| matches!(a.decision, Ok(Decision::Link)))
+            .map(|a| a.output.clone());
+
+        let save = |output: &Path| {
+            let state = State {
+                source: id.clone(),
+                output: Some(output.to_path_buf()),
+                error: None,
+                plan_key: None,
+            };
+            save_state(&state_file, &state)
+                .map_err(|e| format!("can't save state {}: {e}", state_file.display()))
+        };
+        let result = match (plays_as_is, existing.first()) {
+            (_, None) => Adopted::NoOutput,
+            (Some(target), Some(_)) => {
+                if same_file(video, &target) && existing.len() == 1 {
+                    if recorded {
+                        Adopted::AlreadyRecorded
+                    } else {
+                        save(&target)?;
+                        Adopted::Adopted(target)
+                    }
+                } else {
+                    // Copies to replace, found before linking (the target may be one of them).
+                    let replaced: Vec<PathBuf> = existing
+                        .into_iter()
+                        .filter(|p| !same_file(video, p))
+                        .collect();
+                    link(video, &target)?;
+                    for p in replaced.iter().filter(|p| **p != target) {
+                        std::fs::remove_file(p)
+                            .map_err(|e| format!("can't remove {}: {e}", p.display()))?;
+                    }
+                    save(&target)?;
+                    Adopted::Relinked {
+                        output: target,
+                        replaced,
+                    }
+                }
+            }
+            (None, Some(_)) if recorded => Adopted::AlreadyRecorded,
+            (None, Some(found)) => {
+                save(found)?;
+                Adopted::Adopted(found.clone())
             }
         };
         results.push((profile.name.as_str(), result));
     }
     Ok(results)
+}
+
+/// Whether `a` and `b` are the same file (hard links of each other).
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
+        _ => false,
+    }
 }
 
 /// Whether only the sidecars changed since `previous` made `output` with the same plan
