@@ -328,6 +328,61 @@ fn audio_only_transcode() {
 }
 
 #[test]
+fn styled_subtitles_stay_ass_in_matroska() {
+    // Anime: HEVC needs an encode, and the ASS subtitles have signs and positions that
+    // mov_text would turn into garbage, so they're copied into Matroska with their fonts.
+    let p = probe(
+        "matroska,webm",
+        6_000_000,
+        &[
+            r#"{"index":0,"codec_type":"video","codec_name":"hevc","profile":"Main 10","width":1920,"height":1080,
+                "pix_fmt":"yuv420p10le","avg_frame_rate":"24000/1001"}"#,
+            &audio(1, "aac", 2, r#","disposition":{"default":1}"#),
+            &sub(2, "ass", ""),
+        ],
+    );
+    let plan = convert(decide(&p, &pi3(), &[]));
+    assert_eq!(plan.container, OutputContainer::Matroska);
+    let s = plan.subtitle.as_ref().unwrap();
+    assert_eq!(s.convert_to, None);
+    let a = args_string(&plan, &Prepared::default());
+    assert!(a.contains("-map 0:2 -c:s copy"), "{a}");
+    assert!(a.contains("-map 0:t? -c:t copy"), "{a}");
+
+    // a subtitle-only update copies the fonts from the source too
+    let u = subtitle_update_args(
+        &plan,
+        Path::new("/out/old.mkv"),
+        Path::new("/lib/in.mkv"),
+        &Prepared::default(),
+        Path::new("/out/new.mkv"),
+    )
+    .unwrap()
+    .iter()
+    .map(|s| s.to_string_lossy().into_owned())
+    .collect::<Vec<_>>()
+    .join(" ");
+    assert!(u.contains("-map 1:2 -c:s copy"), "{u}");
+    assert!(u.contains("-map 1:t? -c:t copy"), "{u}");
+
+    // plain text still goes to mov_text in MP4, without attachments
+    let p = probe(
+        "matroska,webm",
+        6_000_000,
+        &[
+            r#"{"index":0,"codec_type":"video","codec_name":"hevc","profile":"Main","width":1920,"height":1080,
+                "pix_fmt":"yuv420p","avg_frame_rate":"24000/1001"}"#,
+            &audio(1, "aac", 2, r#","disposition":{"default":1}"#),
+            &sub(2, "subrip", ""),
+        ],
+    );
+    let plan = convert(decide(&p, &pi3(), &[]));
+    assert_eq!(plan.container, OutputContainer::Mp4);
+    assert_eq!(plan.subtitle.as_ref().unwrap().convert_to, Some("mov_text"));
+    assert!(!args_string(&plan, &Prepared::default()).contains("0:t"));
+}
+
+#[test]
 fn audio_mp4_cant_hold_switches_to_matroska() {
     // FLV needs a remux; Vorbis is fine on the Pi, but MP4 can't hold it: use Matroska
     let p = probe("flv", 8_000_000, &[&h264(""), &audio(1, "vorbis", 2, "")]);
