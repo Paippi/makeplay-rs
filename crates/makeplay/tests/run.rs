@@ -288,6 +288,18 @@ fn subtitle_changes_reuse_the_conversion() {
     assert_eq!(video_hash(&out), encoded);
     assert_eq!(run(), Outcome::UpToDate);
 
+    // an adopted output has no plan key; a new subtitle still only remuxes it
+    let state = root.join("out/.makeplay/big.mkv.json");
+    let mut json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&state).unwrap()).unwrap();
+    json["plan_key"] = serde_json::Value::Null;
+    std::fs::write(&state, json.to_string()).unwrap();
+    std::fs::write(&srt, "1\n00:00:00,000 --> 00:00:01,000\nAdopted\n").unwrap();
+    assert!(matches!(run(), Outcome::SubtitlesUpdated { .. }));
+    assert_eq!(video_hash(&out), encoded);
+    std::fs::remove_file(&srt).unwrap();
+    assert!(matches!(run(), Outcome::SubtitlesUpdated { .. }));
+
     // replacing the video itself: a full conversion
     ffmpeg(&format!(
         "-f lavfi -i testsrc=s=1280x720:r=25:d=1 -f lavfi -i sine=d=1 -c:v libx264 -pix_fmt yuv420p -c:a aac {}",
