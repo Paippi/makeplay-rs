@@ -2,7 +2,9 @@
 
 use crate::config::{Config, Profile};
 use crate::library;
-use canplay::{Probe, Report, Selection, Sidecar, check, find_sidecars, select};
+use canplay::{
+    CheckOptions, Probe, Report, Selection, Sidecar, SubtitleSource, check, find_sidecars, select,
+};
 use makeplay_plan::{Decision, PlanError, plan};
 use std::path::{Path, PathBuf};
 
@@ -40,7 +42,8 @@ pub fn analyze<'a>(config: &'a Config, video: &Path) -> Result<VideoAnalysis<'a>
         .iter()
         .map(|profile| {
             let selection = select(&probe, &sidecars, &profile.select);
-            let report = check(&probe, &selection, &profile.device, &profile.check);
+            let options = check_options(profile, &selection);
+            let report = check(&probe, &selection, &profile.device, &options);
             let decision = plan(
                 &probe,
                 &selection,
@@ -70,4 +73,19 @@ pub fn analyze<'a>(config: &'a Config, video: &Path) -> Result<VideoAnalysis<'a>
         sidecars,
         profiles,
     })
+}
+
+/// The profile's check options, with burning switched on for styled subtitles when the
+/// profile asks for that.
+fn check_options(profile: &Profile, selection: &Selection) -> CheckOptions {
+    let styled = selection.subtitle.as_ref().is_some_and(|s| {
+        let format = match &s.source {
+            SubtitleSource::Embedded { codec, .. } => codec.as_deref().unwrap_or_default(),
+            SubtitleSource::External { format, .. } => format.as_str(),
+        };
+        matches!(format, "ass" | "ssa")
+    });
+    let mut options = profile.check.clone();
+    options.burn_subtitles |= profile.burn_styled && styled;
+    options
 }

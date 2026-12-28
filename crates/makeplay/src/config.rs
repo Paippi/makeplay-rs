@@ -14,6 +14,7 @@
 //! languages = ["en"]
 //! variants = ["full", "sdh", "forced"]
 //! burn = true                    # burn in even if the device could show them softly
+//! burn_styled = true             # burn in only styled (ASS/SSA) subtitles; others stay soft
 //!
 //! [profiles.livingroom.encode]
 //! crf = 19
@@ -110,6 +111,7 @@ struct SubtitleConfig {
     languages: Vec<String>,
     variants: Vec<String>,
     burn: bool,
+    burn_styled: bool,
     prefer_external: bool,
     embed_into_original: bool,
 }
@@ -120,6 +122,7 @@ impl Default for SubtitleConfig {
             languages: Vec::new(),
             variants: vec!["full".into(), "sdh".into(), "forced".into()],
             burn: false,
+            burn_styled: false,
             prefer_external: true,
             embed_into_original: false,
         }
@@ -170,6 +173,9 @@ pub struct Profile {
     pub select: SelectOptions,
     pub check: CheckOptions,
     pub settings: Settings,
+    /// Burn styled (ASS/SSA) subtitles in, even when the device could render them: their
+    /// effects can be too heavy for a slow player. Other subtitles follow `check`.
+    pub burn_styled: bool,
     /// Put sidecar subtitles into the original video (and delete the sidecar) when that's
     /// all that keeps it from being linked. Off by default: it changes the library.
     pub embed_into_original: bool,
@@ -292,6 +298,7 @@ impl Config {
                     container,
                     prefer,
                 },
+                burn_styled: p.subtitles.burn_styled,
                 embed_into_original: p.subtitles.embed_into_original,
             });
         }

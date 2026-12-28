@@ -594,3 +594,91 @@ fn subtitle_files_are_linked_next_to_links() {
     assert!(!root.join("embed.en.srt").exists());
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn styled_subtitles_keep_or_burn() {
+    if !has_ffmpeg() {
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("makeplay-ass-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let ass = root.join("s.ass");
+    std::fs::write(
+        &ass,
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 320\nPlayResY: 240\n\n\
+         [V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+         Style: Default,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,1,0,2,10,10,10,1\n\n\
+         [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+         Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\\pos(160,40)}Sign\n",
+    )
+    .unwrap();
+    let srt = root.join("s.srt");
+    std::fs::write(&srt, "1\n00:00:00,000 --> 00:00:01,000\nHello\n").unwrap();
+    // too big for the device, so both need converting; one has ASS, the other SRT
+    let big = "-f lavfi -i testsrc2=s=1280x720:r=25:d=1 -f lavfi -i sine=d=1";
+    for (name, sub) in [("styled.mkv", &ass), ("plain.mkv", &srt)] {
+        ffmpeg(&format!(
+            "{big} -i {} -map 0 -map 1 -map 2 -c:v libx264 -pix_fmt yuv420p -c:a aac -c:s {} -metadata:s:s:0 language=eng {}",
+            sub.display(),
+            if name == "styled.mkv" { "ass" } else { "srt" },
+            root.join(name).display()
+        ));
+    }
+    let device = CONFIG.replace(
+        r#"audio = [{ codec = "aac", max_channels = 2 }] }"#,
+        r#"audio = [{ codec = "aac", max_channels = 2 }], subtitles = { soft = ["subrip", "ass", "mov_text"] } }"#,
+    );
+    let run = |c: &Config, name: &str| {
+        run_video(c, &root.join(name), RunOptions::default(), |_| {})
+            .unwrap()
+            .remove(0)
+            .1
+    };
+    let codecs = |p: &str| -> Vec<String> {
+        probe(&root.join(p))
+            .streams
+            .iter()
+            .filter_map(|s| s.codec_name.clone())
+            .collect()
+    };
+
+    // ASS stays ASS, in Matroska
+    let config = Config::parse(&device, &root).unwrap();
+    assert!(matches!(
+        run(&config, "styled.mkv"),
+        Outcome::Converted { .. }
+    ));
+    assert!(codecs("out/styled.mkv").contains(&"ass".to_string()));
+    assert!(matches!(
+        run(&config, "plain.mkv"),
+        Outcome::Converted { .. }
+    ));
+    assert!(codecs("out/plain.mp4").contains(&"mov_text".to_string()));
+
+    // burn_styled burns the ASS one in and leaves the SRT one soft
+    std::fs::remove_dir_all(root.join("out")).unwrap();
+    let burning = Config::parse(
+        &device.replace(
+            "subtitles = { languages = [\"en\"] }",
+            "subtitles = { languages = [\"en\"], burn_styled = true }",
+        ),
+        &root,
+    )
+    .unwrap();
+    assert!(matches!(
+        run(&burning, "styled.mkv"),
+        Outcome::Converted { .. }
+    ));
+    let burned = codecs("out/styled.mp4");
+    assert!(
+        !burned.iter().any(|c| c == "ass" || c == "mov_text"),
+        "{burned:?}"
+    );
+    assert!(matches!(
+        run(&burning, "plain.mkv"),
+        Outcome::Converted { .. }
+    ));
+    assert!(codecs("out/plain.mp4").contains(&"mov_text".to_string()));
+    std::fs::remove_dir_all(&root).unwrap();
+}
