@@ -17,6 +17,8 @@ output_dir = "rp3"          # relative to the library, or absolute
 languages = ["en"]                    # in order of preference; empty = no subtitles
 variants = ["full", "sdh", "forced"]  # acceptable kinds, in order of preference
 burn = false                          # true: always burn in, even if the player could show them
+burn_styled = false                   # true: burn in only styled (ASS/SSA) subtitles, e.g. anime
+                                      # signs and karaoke that are too heavy for a slow player
 prefer_external = true                # a Movie.en.srt beats an embedded track of the same kind
 embed_into_original = false           # true: when a Movie.en.srt is all that keeps a video from
                                       # being used as it is, put it into the original video and

@@ -234,9 +234,10 @@ fn run<'a>(
             Ok(Decision::Convert(plan)) => Some(plan.key_without_subtitles()),
             _ => None,
         };
+        let burns = matches!(&a.decision, Ok(Decision::Convert(plan)) if plan.burns_subtitles());
         let subtitles_only = previous
             .as_ref()
-            .is_some_and(|p| subtitles_only_change(p, &id, &a.output, plan_key.as_deref()));
+            .is_some_and(|p| subtitles_only_change(p, &id, &a.output, plan_key.as_deref(), burns));
         let old_subtitles = previous.as_ref().and_then(|s| s.subtitles.clone());
         if let Some(old) = previous.and_then(|s| s.output) {
             // A previous output under another name (e.g. .mkv, now .mp4) would be stale.
@@ -442,11 +443,17 @@ fn same_file(a: &Path, b: &Path) -> bool {
 
 /// Whether only the sidecars changed since `previous` made `output` with the same plan
 /// (apart from subtitles), so the output can be remuxed instead of converted again.
+///
+/// States without a plan key (outputs taken over with `adopt`) are trusted to match: the
+/// output is at the path today's plan would use, and converting it again only because a
+/// subtitle arrived would waste hours. Not when today's plan burns subtitles in: whether
+/// the adopted output has them burned in can't be known.
 fn subtitles_only_change(
     previous: &State,
     now: &SourceId,
     output: &Path,
     plan_key: Option<&str>,
+    burns: bool,
 ) -> bool {
     previous.error.is_none()
         && previous.source != *now
@@ -454,7 +461,10 @@ fn subtitles_only_change(
         && previous.output.as_deref() == Some(output)
         && output.exists()
         && plan_key.is_some()
-        && previous.plan_key.as_deref() == plan_key
+        && previous
+            .plan_key
+            .as_deref()
+            .map_or(!burns, |key| Some(key) == plan_key)
 }
 
 /// Remux the existing `output` with `plan`'s subtitle track, keeping its video and audio.
