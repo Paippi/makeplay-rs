@@ -107,6 +107,10 @@ pub fn ffmpeg_args(
         if let Some(lang) = &s.language {
             a.push(["-metadata:s:s:0"]).fmt(format!("language={lang}"));
         }
+        if keeps_attachments(plan) {
+            // fonts that styled (ASS) subtitles refer to
+            a.push(["-map", "0:t?", "-c:t", "copy"]);
+        }
     } else {
         a.push(["-sn"]);
     }
@@ -179,6 +183,9 @@ pub fn subtitle_update_args(
             ]);
             if let Some(lang) = &s.language {
                 a.push(["-metadata:s:s:0"]).fmt(format!("language={lang}"));
+            }
+            if keeps_attachments(plan) {
+                a.push(["-map", "1:t?", "-c:t", "copy"]);
             }
         }
         _ => {
@@ -279,4 +286,13 @@ impl Args {
         self.0.push(p.as_os_str().to_owned());
         self
     }
+}
+
+/// Whether to copy the source's attachments: an embedded subtitle copied as it is into
+/// Matroska may be styled ASS, whose fonts are stored as attachments.
+fn keeps_attachments(plan: &Plan) -> bool {
+    plan.container == OutputContainer::Matroska
+        && plan.subtitle.as_ref().is_some_and(|s| {
+            s.convert_to.is_none() && matches!(s.source, SubtitleRef::Embedded { .. })
+        })
 }

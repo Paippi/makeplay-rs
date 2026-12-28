@@ -257,7 +257,11 @@ pub fn plan(
         let mkv_ok = device.supports_container(Container::Matroska);
         let mov_text_ok =
             kind == SubtitleKind::Text && device.supports_soft_subtitle(SubtitleCodec::MovText);
-        if container == OutputContainer::Mp4 && !(mov_text_ok || format == "mov_text") && mkv_ok {
+        // ASS/SSA carry positions, styles and drawn signs that mov_text can't hold, so
+        // converting them is a last resort, used only when Matroska isn't an option.
+        let styled = matches!(format.as_str(), "ass" | "ssa");
+        let fits_mp4 = format == "mov_text" || (mov_text_ok && !styled);
+        if container == OutputContainer::Mp4 && !fits_mp4 && mkv_ok {
             container = OutputContainer::Matroska;
         }
         let convert_to = match container {
