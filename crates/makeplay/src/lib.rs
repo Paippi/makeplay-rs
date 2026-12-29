@@ -16,5 +16,6 @@ pub mod pool;
 pub mod prune;
 pub mod report;
 pub mod run;
+pub mod status;
 pub mod watch;
 pub mod worker;

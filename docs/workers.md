@@ -78,6 +78,26 @@ systemctl --user enable --now makeplay-worker
 
 The worker runs whenever you're logged in, at a lower priority than your desktop.
 
+## What's happening
+
+`makeplay status` on the server shows each profile's records and what the workers are
+doing:
+
+```
+livingroom -> /srv/data/devices/rp3
+  up to date    540   (312 linked, 228 converted)
+  to do           8   (makeplay status --todo)
+  failed          3   (makeplay status --failed)
+
+workers
+  paipserver  Fire Force - S01E03 - The Rookie Fire Soldier Games    11%  ~3h 5m left
+  pc          Fire Force - S01E04 - The Hero and the Princess        43%  ~12m 0s left
+  waiting: 6   next: Fire Force - S01E05 …, …
+```
+
+The time left appears after about half a minute of converting. Workers older than the
+coordinator show only how long they've been running.
+
 ## Reading the logs
 
 `journalctl --user -u makeplay -f` on the server:

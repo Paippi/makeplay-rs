@@ -6,7 +6,10 @@
 
 use crate::coordinator::{Hello, POLL};
 use crate::fonts::{self, Problem};
-use crate::job::{Inputs, JobSpec, PROTOCOL, Step, dump_fonts, ffmpeg, last_lines, resolve};
+use crate::job::{
+    Inputs, JobSpec, PROGRESS_ARGS, PROTOCOL, Progress, SharedLive, Step, dump_fonts, ffmpeg,
+    last_lines, read_progress, resolve,
+};
 use crate::pool::Offer;
 use std::fs::File;
 use std::io::Read;
@@ -302,10 +305,12 @@ fn supervise(
     beats: &mut Heartbeats,
 ) -> Result<Ended, String> {
     let mut child = cmd
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("can't run ffmpeg: {e}"))?;
     let stderr = collect(&mut child);
+    read_progress(&mut child, Arc::clone(&beats.live));
     let kill = |child: &mut Child| {
         let _ = child.kill();
         let _ = child.wait();
@@ -349,6 +354,8 @@ enum Beat {
 struct Heartbeats {
     last: Instant,
     unreachable_since: Option<Instant>,
+    /// Progress to report.
+    live: SharedLive,
 }
 
 impl Heartbeats {
@@ -356,7 +363,15 @@ impl Heartbeats {
         Self {
             last: Instant::now(),
             unreachable_since: None,
+            live: SharedLive::default(),
         }
+    }
+
+    fn report(&self, p: Progress) {
+        self.live
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .report(p);
     }
 
     fn beat(&mut self, client: &Client, lease: u64) -> Beat {
@@ -364,7 +379,9 @@ impl Heartbeats {
             return Beat::Ok;
         }
         self.last = Instant::now();
-        match client.post(&format!("leases/{lease}/heartbeat"), "") {
+        let progress = self.live.lock().unwrap_or_else(|e| e.into_inner()).progress;
+        let body = serde_json::to_string(&progress).expect("serializes");
+        match client.post(&format!("leases/{lease}/heartbeat"), &body) {
             Ok(200) => {
                 if self.unreachable_since.take().is_some() {
                     println!("the coordinator is back; carrying on");
@@ -411,6 +428,10 @@ fn convert(client: &Client, lease: u64, job: &JobSpec) -> Result<bool, String> {
         options: &options,
     };
     let mut beats = Heartbeats::new();
+    beats.report(Progress {
+        preparing: true,
+        done_secs: None,
+    });
     for step in &job.prepare {
         match step {
             Step::Ffmpeg(args) => {
@@ -428,7 +449,10 @@ fn convert(client: &Client, lease: u64, job: &JobSpec) -> Result<bool, String> {
     }
 
     let output = format!("output.{}", job.output_ext);
-    let cmd = ffmpeg(&resolve(&job.args, &inputs, &output), &dir.0);
+    beats.report(Progress::default());
+    let mut args: Vec<String> = PROGRESS_ARGS.map(String::from).to_vec();
+    args.extend(resolve(&job.args, &inputs, &output));
+    let cmd = ffmpeg(&args, &dir.0);
     match supervise(client, lease, cmd, &mut beats)? {
         Ended::Done(fonts) => {
             let warnings = fonts::substitutions(&fonts, &dir.0.join("fonts"));
@@ -519,6 +543,7 @@ mod tests {
             prepare: vec![],
             output_ext: "mp4".into(),
             label: String::new(),
+            duration: None,
         };
         assert_eq!(
             input_url(&spec, &client, 7, 0),

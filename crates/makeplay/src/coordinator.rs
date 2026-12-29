@@ -5,10 +5,12 @@
 //! - `POST /v1/next` with `{"protocol": 1, "worker": "pc"}`: waits up to 25 s for a job;
 //!   200 with an [`Offer`], or 204.
 //! - `POST /v1/bye` with the same body: the worker is stopping.
+//! - `GET /v1/status`: workers, running jobs and the queue ([`crate::pool::Status`]).
 //! - `GET /v1/leases/<lease>/inputs/<n>/<name>`: an input, with range requests (FFmpeg reads
 //!   the source this way).
 //! - `GET /v1/leases/<lease>/files/<n>`: a prepared file.
-//! - `POST /v1/leases/<lease>/heartbeat`, `/release`, `/fail` (body: the error),
+//! - `POST /v1/leases/<lease>/heartbeat` (body: optionally the [`crate::job::Progress`]),
+//!   `/release`, `/fail` (body: the error),
 //!   `/warnings` (body: a JSON list, e.g. fonts that were replaced).
 //! - `PUT /v1/leases/<lease>/output` with `X-Makeplay-Size`: the output.
 //!
@@ -114,6 +116,12 @@ fn handle(mut request: Request, pool: &Pool, token: &str) {
     let method = request.method().clone();
     match (&method, parts.as_slice()) {
         (Method::Post, ["v1", "next"]) => next(request, pool),
+        (Method::Get, ["v1", "status"]) => {
+            let body = serde_json::to_string(&pool.status()).expect("status serializes");
+            let response =
+                Response::from_string(body).with_header(header("Content-Type", "application/json"));
+            let _ = request.respond(response);
+        }
         (Method::Post, ["v1", "bye"]) => {
             if let Some(hello) = hello(&mut request) {
                 pool.worker_bye(&hello.worker);
@@ -140,7 +148,10 @@ fn handle(mut request: Request, pool: &Pool, token: &str) {
                     }
                 }
                 (Method::Post, ["heartbeat"]) => {
-                    let ok = pool.worker_heartbeat(lease);
+                    let mut body = String::new();
+                    let _ = request.as_reader().take(4096).read_to_string(&mut body);
+                    let progress = serde_json::from_str(&body).ok();
+                    let ok = pool.worker_heartbeat(lease, progress);
                     let _ = request.respond(status(if ok { 200 } else { 410 }));
                 }
                 (Method::Post, ["release"]) => {

@@ -56,6 +56,19 @@ enum Command {
         /// Videos whose outputs to adopt (default: the whole library).
         files: Vec<PathBuf>,
     },
+    /// Show where the library stands for each profile and, with a coordinator, what the
+    /// workers are doing. Reads records only; nothing is probed or changed.
+    Status {
+        /// List the videos that failed, with their errors.
+        #[arg(long)]
+        failed: bool,
+        /// List the videos still to do, with why.
+        #[arg(long)]
+        todo: bool,
+        /// Everything as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Remove outputs whose video is gone from the library (deleted, or upgraded under
     /// another name), with their subtitle files and records. `watch` does this by itself.
     Prune {
@@ -137,6 +150,23 @@ fn main() -> ExitCode {
             }
         }
         Command::Adopt { relink, files } => adopt(&config, relink, files),
+        Command::Status { failed, todo, json } => match makeplay::status::summarize(&config) {
+            Ok(summary) if json => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&summary).expect("serializes")
+                );
+                ExitCode::SUCCESS
+            }
+            Ok(summary) => {
+                print!("{}", makeplay::status::render(&summary, failed, todo));
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        },
         Command::Prune {
             dry_run,
             force,
