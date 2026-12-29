@@ -7,7 +7,7 @@ use makeplay::report::duration;
 use makeplay::run::{Adopted, Outcome, RunOptions, adopt_video, run_video};
 use makeplay::watch::{WatchOptions, remove_partials, watch};
 use makeplay::worker::WorkerOptions;
-use makeplay::{library, report};
+use makeplay::{library, prune, report};
 use makeplay_plan::Decision;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -54,6 +54,19 @@ enum Command {
         relink: bool,
         /// Videos whose outputs to adopt (default: the whole library).
         files: Vec<PathBuf>,
+    },
+    /// Remove outputs whose video is gone from the library (deleted, or upgraded under
+    /// another name), with their subtitle files and records. `watch` does this by itself.
+    Prune {
+        /// Only show what would be removed.
+        #[arg(long)]
+        dry_run: bool,
+        /// Remove even when most outputs' videos seem to be gone (normally a sign that the
+        /// library isn't mounted).
+        #[arg(long)]
+        force: bool,
+        /// Files or folders in the library to look at (default: all of it).
+        paths: Vec<PathBuf>,
     },
     /// Process the library, then keep watching it and process new and changed videos.
     Watch {
@@ -122,6 +135,35 @@ fn main() -> ExitCode {
             }
         }
         Command::Adopt { relink, files } => adopt(&config, relink, files),
+        Command::Prune {
+            dry_run,
+            force,
+            paths,
+        } => {
+            let paths = if paths.is_empty() {
+                vec![config.library.clone()]
+            } else {
+                paths
+                    .into_iter()
+                    .map(|p| std::path::absolute(&p).unwrap_or(p))
+                    .collect()
+            };
+            let mut ok = true;
+            let mut removed = 0;
+            for path in &paths {
+                match prune_path(&config, path, dry_run, force) {
+                    Some(n) => removed += n,
+                    None => ok = false,
+                }
+            }
+            let verb = if dry_run { "would remove" } else { "removed" };
+            println!("{verb} {removed} outputs of videos that are gone");
+            if ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
         Command::Worker { .. } => unreachable!("handled above"),
         Command::Watch { settle, rescan } => {
             let removed = remove_partials(&config);
@@ -156,9 +198,18 @@ fn main() -> ExitCode {
                 retry_failed: false,
                 pool: Some(&pool),
             };
-            let result = watch(&config, opts, |files| {
-                process(&config, run_opts, files);
-            });
+            let result = watch(
+                &config,
+                opts,
+                |files| {
+                    process(&config, run_opts, files);
+                },
+                |paths| {
+                    for path in paths {
+                        prune_path(&config, path, false, false);
+                    }
+                },
+            );
             match result {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
@@ -292,6 +343,49 @@ fn process_one(config: &Config, opts: RunOptions, file: &Path, prefix: &str) -> 
         println!("{prefix}{}: {profile} {line}", rel(file));
     }
     (done, failed)
+}
+
+/// Remove the outputs of videos at or under `path` that are gone, printing each. Returns
+/// how many outputs (one per video and profile) were removed, or `None` if refused or failed.
+fn prune_path(config: &Config, path: &Path, dry_run: bool, force: bool) -> Option<usize> {
+    let rel = |p: &Path| {
+        p.strip_prefix(&config.library)
+            .unwrap_or(p)
+            .display()
+            .to_string()
+    };
+    let orphans = match prune::check(config, path, force) {
+        Ok(o) => o,
+        Err(e) => {
+            println!("{e}");
+            return None;
+        }
+    };
+    let mut ok = true;
+    for o in &orphans {
+        let files: Vec<String> = o.files.iter().map(|f| rel(f)).collect();
+        let what = if files.is_empty() {
+            "its record".to_owned()
+        } else {
+            files.join(", ")
+        };
+        if dry_run {
+            println!(
+                "{} is gone: would remove {what} ({})",
+                rel(&o.source),
+                o.profile
+            );
+            continue;
+        }
+        match prune::remove(config, o) {
+            Ok(()) => println!("{} is gone: removed {what} ({})", rel(&o.source), o.profile),
+            Err(e) => {
+                println!("{}: {} {e}", rel(&o.source), o.profile);
+                ok = false;
+            }
+        }
+    }
+    ok.then_some(orphans.len())
 }
 
 fn worker(server: String, token_file: &Path, name: Option<String>) -> ExitCode {

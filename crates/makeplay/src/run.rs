@@ -108,16 +108,16 @@ fn mtime_ns(m: &std::fs::Metadata) -> i128 {
 
 /// What a profile last did for a video.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct State {
+pub(crate) struct State {
     source: SourceId,
-    output: Option<PathBuf>,
+    pub(crate) output: Option<PathBuf>,
     error: Option<String>,
     /// `Plan::key_without_subtitles` of the conversion that made the output.
     #[serde(default)]
     plan_key: Option<String>,
     /// A subtitle file linked next to the output.
     #[serde(default)]
-    subtitles: Option<PathBuf>,
+    pub(crate) subtitles: Option<PathBuf>,
 }
 
 fn state_path(config: &Config, profile: &Profile, video: &Path) -> PathBuf {
@@ -127,7 +127,7 @@ fn state_path(config: &Config, profile: &Profile, video: &Path) -> PathBuf {
     profile.output_dir.join(".makeplay").join(name)
 }
 
-fn load_state(path: &Path) -> Option<State> {
+pub(crate) fn load_state(path: &Path) -> Option<State> {
     serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
 }
 

@@ -19,3 +19,4 @@ record that supersedes the old one. Copy [`template.md`](template.md) to
 | [0010](0010-embedding-subtitles-into-originals.md) | Embedding subtitles into originals (opt-in) | Accepted |
 | [0011](0011-subtitle-files-next-to-links.md) | Subtitle files next to linked videos | Accepted |
 | [0012](0012-workers.md) | Workers: other machines convert over HTTP while they're online | Accepted |
+| [0013](0013-removing-outputs-of-gone-videos.md) | Removing outputs of videos that are gone | Accepted |

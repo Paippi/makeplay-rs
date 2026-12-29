@@ -75,10 +75,17 @@ pub struct Job {
 impl Job {
     /// Run the job on this machine.
     pub fn run_here(&self) -> Result<(), String> {
-        let args = self.spec.resolve(
-            |n| self.inputs[n].to_string_lossy().into_owned(),
-            &self.output.to_string_lossy(),
-        );
+        // FFmpeg runs in the working directory, so relative paths (a library given
+        // relative to the config file) must be made absolute.
+        let absolute = |p: &Path| {
+            std::path::absolute(p)
+                .unwrap_or_else(|_| p.to_path_buf())
+                .to_string_lossy()
+                .into_owned()
+        };
+        let args = self
+            .spec
+            .resolve(|n| absolute(&self.inputs[n]), &absolute(&self.output));
         let out = Command::new("ffmpeg")
             .args(&args)
             .current_dir(&self.work)

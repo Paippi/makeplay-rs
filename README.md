@@ -63,6 +63,14 @@ is used and styled text can run off the screen. On Debian or Ubuntu:
 sudo apt install fonts-liberation   # metric-compatible stand-ins for Arial, Times New Roman, Courier New
 ```
 
+## Videos that are gone
+
+When a video is deleted, or replaced with a better version under a new name (as Sonarr
+and Radarr do), `makeplay watch` removes its output and the subtitle file next to it,
+so players don't list it twice. Only files makeplay made are removed, and nothing at all
+if most of the library seems to be gone (not mounted?). `makeplay prune --dry-run` shows
+what would be removed; `makeplay prune` removes it.
+
 ## Let other machines help
 
 A slow server can hand conversions to faster machines while they're on. Add a

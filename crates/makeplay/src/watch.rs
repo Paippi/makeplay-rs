@@ -49,20 +49,24 @@ impl Pending {
     }
 
     /// Videos ready to process: quiet for `settle`, with the same size as at the previous
-    /// check. `size` returns `None` for files that are gone, which are dropped.
+    /// check. `size` returns `None` for paths that are gone, which are returned separately
+    /// (as `(ready, gone)`).
     pub fn ready(
         &mut self,
         now: Instant,
         settle: Duration,
         size: impl Fn(&Path) -> Option<u64>,
-    ) -> Vec<PathBuf> {
-        let mut ready = Vec::new();
+    ) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        let (mut ready, mut gone) = (Vec::new(), Vec::new());
         self.videos.retain(|path, (last, checked)| {
             if now.duration_since(*last) < settle {
                 return true;
             }
             match size(path) {
-                None => false,
+                None => {
+                    gone.push(path.clone());
+                    false
+                }
                 Some(s) if *checked == Some(s) => {
                     ready.push(path.clone());
                     false
@@ -74,7 +78,7 @@ impl Pending {
                 }
             }
         });
-        ready
+        (ready, gone)
     }
 }
 
@@ -150,11 +154,14 @@ pub fn remove_partials(config: &Config) -> usize {
 }
 
 /// Watch the library forever, calling `process` for every video that needs a look:
-/// everything at startup and at each rescan, and settled videos after changes.
+/// everything at startup and at each rescan, and settled videos after changes. `gone` is
+/// called with files and folders that disappeared (deleted, renamed or moved away), and
+/// with the whole library before each full scan, so their outputs can be removed.
 pub fn watch(
     config: &Config,
     opts: WatchOptions,
     mut process: impl FnMut(&[PathBuf]),
+    mut gone: impl FnMut(&[PathBuf]),
 ) -> Result<(), String> {
     let (tx, rx) = mpsc::channel();
     let mut watcher =
@@ -166,6 +173,7 @@ pub fn watch(
     let scan = || {
         library::scan(&config.library, &output_dirs(config)).map_err(|e| format!("can't scan: {e}"))
     };
+    gone(std::slice::from_ref(&config.library));
     process(&scan()?);
     let mut last_scan = Instant::now();
     let mut pending = Pending::default();
@@ -173,12 +181,19 @@ pub fn watch(
     loop {
         match rx.recv_timeout(Duration::from_secs(1)) {
             Ok(Ok(event)) => {
-                let relevant = matches!(event.kind, EventKind::Create(_) | EventKind::Modify(_));
+                let relevant = matches!(
+                    event.kind,
+                    EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
+                );
                 if relevant {
                     let now = Instant::now();
                     for path in &event.paths {
                         for video in affected(config, path) {
                             pending.mark(video, now);
+                        }
+                        // deleted or renamed away: checked again once things settle
+                        if !ignored(config, path) && path.symlink_metadata().is_err() {
+                            pending.mark(path.clone(), now);
                         }
                     }
                 }
@@ -189,14 +204,18 @@ pub fn watch(
         }
 
         if !pending.is_empty() {
-            let ready = pending.ready(Instant::now(), opts.settle, |p| {
+            let (ready, removed) = pending.ready(Instant::now(), opts.settle, |p| {
                 std::fs::metadata(p).ok().map(|m| m.len())
             });
+            if !removed.is_empty() {
+                gone(&removed);
+            }
             if !ready.is_empty() {
                 process(&ready);
             }
         }
         if last_scan.elapsed() >= opts.rescan {
+            gone(std::slice::from_ref(&config.library));
             process(&scan()?);
             last_scan = Instant::now();
         }
@@ -220,38 +239,41 @@ mod tests {
         let mut pending = Pending::default();
         pending.mark("a.mkv".into(), at(0));
         assert!(
-            pending.ready(at(5), settle, size).is_empty(),
+            pending.ready(at(5), settle, size).0.is_empty(),
             "not quiet long enough"
         );
         assert!(
-            pending.ready(at(10), settle, size).is_empty(),
+            pending.ready(at(10), settle, size).0.is_empty(),
             "first size check"
         );
 
         // still growing at the next check: wait another settle period
         sizes.borrow_mut().insert("a.mkv".into(), 200);
-        assert!(pending.ready(at(20), settle, size).is_empty());
+        assert!(pending.ready(at(20), settle, size).0.is_empty());
         assert!(
-            pending.ready(at(25), settle, size).is_empty(),
+            pending.ready(at(25), settle, size).0.is_empty(),
             "quiet since the last check only 5 s"
         );
         assert_eq!(
-            pending.ready(at(30), settle, size),
+            pending.ready(at(30), settle, size).0,
             [PathBuf::from("a.mkv")]
         );
         assert!(pending.is_empty());
 
         // a new event restarts the wait
         pending.mark("a.mkv".into(), at(40));
-        assert!(pending.ready(at(50), settle, size).is_empty());
+        assert!(pending.ready(at(50), settle, size).0.is_empty());
         pending.mark("a.mkv".into(), at(55));
-        assert!(pending.ready(at(60), settle, size).is_empty());
-        assert!(pending.ready(at(65), settle, size).is_empty());
-        assert_eq!(pending.ready(at(75), settle, size).len(), 1);
+        assert!(pending.ready(at(60), settle, size).0.is_empty());
+        assert!(pending.ready(at(65), settle, size).0.is_empty());
+        assert_eq!(pending.ready(at(75), settle, size).0.len(), 1);
 
-        // deleted files are dropped
+        // deleted files are reported as gone
         pending.mark("gone.mkv".into(), at(80));
-        assert!(pending.ready(at(90), settle, size).is_empty());
+        assert_eq!(
+            pending.ready(at(90), settle, size),
+            (vec![], vec![PathBuf::from("gone.mkv")])
+        );
         assert!(pending.is_empty());
     }
 
