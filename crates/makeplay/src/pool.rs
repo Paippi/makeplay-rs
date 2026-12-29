@@ -9,6 +9,7 @@
 //! knows them: their workers carry on, and the job is matched up again when the scan
 //! gets to its video, or finished here if the result arrives first.
 
+use crate::fonts::{Lack, needs};
 use crate::job::{Finish, Job, JobSpec};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -51,6 +52,25 @@ struct Entry {
     /// A video's run is waiting for it. Jobs restored after a restart have no owner until
     /// the scan gets to their video.
     owned: bool,
+    /// What a machine needs to run it.
+    needs: Vec<Lack>,
+}
+
+impl Entry {
+    fn new(job: Job, state: State, owned: bool) -> Self {
+        Self {
+            needs: needs(&job.spec.args),
+            job: Arc::new(job),
+            state,
+            here_only: false,
+            owned,
+        }
+    }
+}
+
+/// Whether a machine lacking `lacks` can run a job needing `needs`.
+fn can_run(needs: &[Lack], lacks: &[Lack]) -> bool {
+    !needs.iter().any(|n| lacks.contains(n))
 }
 
 /// A leased job, as saved in the jobs folder.
@@ -69,9 +89,11 @@ struct Inner {
     jobs: BTreeMap<u64, Entry>,
     next_id: u64,
     here_busy: usize,
-    /// Workers waiting for a job right now.
-    idle_workers: usize,
+    /// Workers waiting for a job right now, with what they lack.
+    idle: Vec<(String, Vec<Lack>)>,
     seen: HashMap<String, Instant>,
+    /// Problems each worker reported, to log changes.
+    problems: HashMap<String, Vec<String>>,
 }
 
 impl Inner {
@@ -176,16 +198,15 @@ impl Pool {
                 let id = inner.next_id;
                 inner.jobs.insert(
                     id,
-                    Entry {
-                        job: Arc::new(job),
-                        state: State::Leased {
+                    Entry::new(
+                        job,
+                        State::Leased {
                             lease: s.lease,
                             worker: s.worker,
                             seen: Instant::now(),
                         },
-                        here_only: false,
-                        owned: false,
-                    },
+                        false,
+                    ),
                 );
             }
         }
@@ -290,6 +311,39 @@ impl Pool {
         }
     }
 
+    /// Problems a worker found with itself; logged when they change.
+    pub fn worker_problems(&self, worker: &str, problems: &[String]) {
+        let mut inner = self.lock();
+        let before = inner.problems.insert(worker.to_owned(), problems.to_vec());
+        if before.as_deref() == Some(problems) {
+            return;
+        }
+        if problems.is_empty() {
+            if before.is_some_and(|b| !b.is_empty()) {
+                (self.log)(&format!("worker {worker}: its problems are fixed"));
+            }
+            return;
+        }
+        for p in problems {
+            (self.log)(&format!("worker {worker}: {p}"));
+        }
+        (self.log)(&format!(
+            "worker {worker} gets only jobs it can do properly until that's fixed (restart it after fixing)"
+        ));
+    }
+
+    /// Warnings about a worker's result (fonts that were replaced).
+    pub fn worker_warnings(&self, lease: u64, warnings: &[String]) {
+        let mut inner = self.lock();
+        if let Some(e) = inner.by_lease(lease)
+            && let State::Leased { worker, .. } | State::Uploading { worker, .. } = &e.state
+        {
+            for w in warnings {
+                (self.log)(&format!("{}: on {worker}: {w}", e.job.spec.label));
+            }
+        }
+    }
+
     /// A worker says it's stopping.
     pub fn worker_bye(&self, worker: &str) {
         let mut inner = self.lock();
@@ -327,25 +381,21 @@ impl Pool {
             }
             None => {
                 let id = inner.id();
-                inner.jobs.insert(
-                    id,
-                    Entry {
-                        job: Arc::new(job),
-                        state: State::Waiting,
-                        here_only: false,
-                        owned: true,
-                    },
-                );
+                inner.jobs.insert(id, Entry::new(job, State::Waiting, true));
                 id
             }
         };
         self.cond.notify_all();
         loop {
-            let idle = inner.idle_workers;
             let here_free = inner.here_busy < self.here;
+            // a waiting worker able to run it gets it rather than this machine
+            let worker_can = {
+                let needs = &inner.jobs[&id].needs;
+                inner.idle.iter().any(|(_, lacks)| can_run(needs, lacks))
+            };
             let entry = inner.jobs.get_mut(&id).expect("only removed here");
             match entry.state.clone() {
-                State::Waiting if here_free && (entry.here_only || idle == 0) => {
+                State::Waiting if here_free && (entry.here_only || !worker_can) => {
                     entry.state = State::Here;
                     let job = Arc::clone(&entry.job);
                     inner.here_busy += 1;
@@ -355,7 +405,13 @@ impl Pool {
                     i.here_busy -= 1;
                     i.jobs.remove(&id);
                     self.cond.notify_all();
-                    return result.map(|()| None);
+                    drop(i);
+                    return result.map(|warnings| {
+                        for w in warnings {
+                            (self.log)(&format!("{}: {w}", job.spec.label));
+                        }
+                        None
+                    });
                 }
                 State::Waiting if entry.here_only && self.here == 0 => {
                     inner.jobs.remove(&id);
@@ -398,12 +454,13 @@ impl Pool {
         }
     }
 
-    /// A worker asks for a job, waiting up to `wait` for one.
-    pub fn worker_next(&self, worker: &str, wait: Duration) -> Option<Offer> {
+    /// A worker asks for a job, waiting up to `wait` for one it can run (it lacks
+    /// `lacks`).
+    pub fn worker_next(&self, worker: &str, lacks: &[Lack], wait: Duration) -> Option<Offer> {
         let deadline = Instant::now() + wait;
         let mut inner = self.lock();
         self.saw(&mut inner, worker);
-        inner.idle_workers += 1;
+        inner.idle.push((worker.to_owned(), lacks.to_vec()));
         // jobs waiting for this machine may now go to the worker instead
         self.cond.notify_all();
         let offer = loop {
@@ -415,7 +472,7 @@ impl Pool {
             let found = inner
                 .jobs
                 .values_mut()
-                .find(|e| e.state == State::Waiting && !e.here_only);
+                .find(|e| e.state == State::Waiting && !e.here_only && can_run(&e.needs, lacks));
             if let Some(e) = found {
                 e.state = State::Leased {
                     lease,
@@ -439,7 +496,9 @@ impl Pool {
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
         };
-        inner.idle_workers -= 1;
+        if let Some(i) = inner.idle.iter().position(|(w, _)| w == worker) {
+            inner.idle.remove(i);
+        }
         if let Some(t) = inner.seen.get_mut(worker) {
             *t = Instant::now();
         }
@@ -635,19 +694,19 @@ mod tests {
         let l = Arc::clone(&log);
         let pool = Pool::new(1, move |m| l.lock().unwrap().push(m.to_owned()));
         let short = Duration::from_millis(10);
-        assert!(pool.worker_next("pc", short).is_none());
-        assert!(pool.worker_next("pc", short).is_none());
+        assert!(pool.worker_next("pc", &[], short).is_none());
+        assert!(pool.worker_next("pc", &[], short).is_none());
         // a goodbye ends a waiting request, which doesn't reconnect the worker
         let pool = Arc::new(pool);
         let p = Arc::clone(&pool);
-        let waiting = std::thread::spawn(move || p.worker_next("pc", Duration::from_secs(5)));
-        while pool.lock().idle_workers == 0 {
+        let waiting = std::thread::spawn(move || p.worker_next("pc", &[], Duration::from_secs(5)));
+        while pool.lock().idle.is_empty() {
             std::thread::sleep(Duration::from_millis(10));
         }
         pool.worker_bye("pc");
         assert!(waiting.join().unwrap().is_none());
         pool.worker_bye("pc");
-        assert!(pool.worker_next("pc", short).is_none());
+        assert!(pool.worker_next("pc", &[], short).is_none());
         // silent for too long
         *pool.lock().seen.get_mut("pc").unwrap() -= SEEN;
         pool.prune();
@@ -668,7 +727,9 @@ mod tests {
         let pool = Arc::new(Pool::new(1, |_| {}));
         let p = Arc::clone(&pool);
         let worker = std::thread::spawn(move || {
-            let offer = p.worker_next("pc", Duration::from_secs(5)).expect("a job");
+            let offer = p
+                .worker_next("pc", &[], Duration::from_secs(5))
+                .expect("a job");
             assert!(p.worker_heartbeat(offer.lease));
             assert_eq!(p.worker_file(offer.lease, false, 0), None);
             upload(&p, offer.lease).unwrap();
@@ -677,7 +738,7 @@ mod tests {
             assert!(upload(&p, offer.lease).is_err());
         });
         // let the worker start waiting, so the job goes to it rather than here
-        while pool.lock().idle_workers == 0 {
+        while pool.lock().idle.is_empty() {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(pool.capacity(), 2);
@@ -706,15 +767,19 @@ mod tests {
         // Both are then converted here.
         let p = Arc::clone(&pool);
         let workers = std::thread::spawn(move || {
-            let a = p.worker_next("silent", Duration::from_secs(5)).unwrap();
-            let b = p.worker_next("stopping", Duration::from_secs(5)).unwrap();
+            let a = p
+                .worker_next("silent", &[], Duration::from_secs(5))
+                .unwrap();
+            let b = p
+                .worker_next("stopping", &[], Duration::from_secs(5))
+                .unwrap();
             p.worker_release(b.lease);
             std::thread::sleep(Duration::from_millis(500));
             // the silent worker comes back too late
             assert!(!p.worker_heartbeat(a.lease));
             assert!(upload(&p, a.lease).is_err());
         });
-        while pool.lock().idle_workers == 0 {
+        while pool.lock().idle.is_empty() {
             std::thread::sleep(Duration::from_millis(10));
         }
         let (j1, j2) = (job(&d, "one"), job(&d, "two"));
@@ -739,12 +804,15 @@ mod tests {
             let pool = Arc::new(Pool::new(here, |_| {}));
             let p = Arc::clone(&pool);
             let worker = std::thread::spawn(move || {
-                let offer = p.worker_next("pc", Duration::from_secs(5)).unwrap();
+                let offer = p.worker_next("pc", &[], Duration::from_secs(5)).unwrap();
                 p.worker_failed(offer.lease, "no libass".into());
                 // not offered again
-                assert!(p.worker_next("pc", Duration::from_millis(200)).is_none());
+                assert!(
+                    p.worker_next("pc", &[], Duration::from_millis(200))
+                        .is_none()
+                );
             });
-            while pool.lock().idle_workers == 0 {
+            while pool.lock().idle.is_empty() {
                 std::thread::sleep(Duration::from_millis(10));
             }
             let result = pool.convert(job(&d, "x"));
@@ -784,7 +852,9 @@ mod tests {
         let b = Arc::clone(&before);
         let job = finishing_job(&d);
         std::thread::spawn(move || b.convert(job));
-        let offer = before.worker_next("pc", Duration::from_secs(5)).unwrap();
+        let offer = before
+            .worker_next("pc", &[], Duration::from_secs(5))
+            .unwrap();
         assert_eq!(std::fs::read_dir(&jobs).unwrap().count(), 1, "saved");
 
         // after a restart: the worker carries on, its input is served
@@ -822,7 +892,9 @@ mod tests {
         let b = Arc::clone(&before);
         let job = finishing_job(&d);
         std::thread::spawn(move || b.convert(job));
-        let offer = before.worker_next("pc", Duration::from_secs(5)).unwrap();
+        let offer = before
+            .worker_next("pc", &[], Duration::from_secs(5))
+            .unwrap();
 
         // the result arrives before the scan gets to the video
         let after = restart(&jobs, LEASE);
@@ -849,7 +921,9 @@ mod tests {
             let b = Arc::clone(&before);
             let job = finishing_job(&d);
             std::thread::spawn(move || b.convert(job));
-            let offer = before.worker_next("pc", Duration::from_secs(5)).unwrap();
+            let offer = before
+                .worker_next("pc", &[], Duration::from_secs(5))
+                .unwrap();
             let after = restart(&jobs, Duration::from_millis(100));
             match how {
                 "silent" => {
@@ -864,5 +938,40 @@ mod tests {
             assert_eq!(std::fs::read_dir(&jobs).unwrap().count(), 0, "{how}");
         }
         let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn jobs_go_to_workers_that_can_run_them() {
+        if !has_ffmpeg() {
+            return;
+        }
+        let d = dir("lacks");
+        let pool = Arc::new(Pool::new(1, |_| {}));
+        // a worker without fonts is waiting
+        let p = Arc::clone(&pool);
+        let bare = std::thread::spawn(move || {
+            p.worker_next("bare", &[Lack::Fonts], Duration::from_millis(1500))
+        });
+        while pool.lock().idle.is_empty() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // a job burning subtitles isn't offered to it, and doesn't wait for it either
+        // (an argument mentioning the subtitles filter makes it count as burning)
+        let mut burning = job(&d, "burn");
+        let at = burning.spec.args.len() - 1;
+        burning
+            .spec
+            .args
+            .splice(at..at, ["-metadata".into(), "comment=subtitles=x".into()]);
+        assert_eq!(pool.convert(burning), Ok(None));
+        // a plain one goes to it
+        let p = Arc::clone(&pool);
+        let plain = std::thread::spawn(move || p.convert(job(&dir("lacks2"), "plain")));
+        let offer = bare.join().unwrap().expect("the plain job");
+        assert_eq!(offer.job.label, "plain");
+        upload(&pool, offer.lease).unwrap();
+        assert_eq!(plain.join().unwrap(), Ok(Some("bare".into())));
+        let _ = std::fs::remove_dir_all(d);
+        let _ = std::fs::remove_dir_all(dir("lacks2"));
     }
 }

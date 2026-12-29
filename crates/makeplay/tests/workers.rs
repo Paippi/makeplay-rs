@@ -42,8 +42,13 @@ struct Running {
 
 impl Running {
     fn start(args: &[&str], dir: &Path) -> Self {
+        Self::start_with(args, dir, &[])
+    }
+
+    fn start_with(args: &[&str], dir: &Path, env: &[(&str, &Path)]) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_makeplay"))
             .args(args)
+            .envs(env.iter().copied())
             .current_dir(dir)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -263,6 +268,11 @@ encode = {{ crf = 35, preset = "ultrafast", container = "mkv" }}
             f.display()
         );
     }
+    // the attached "font" isn't one, so libass drew the text with another font
+    assert!(
+        log.contains("styled.mkv: small: on pc: \"Test Font\" was drawn with"),
+        "{log}"
+    );
     // burned in for the small device, soft for the other
     let codecs =
         |f: &str| -> Vec<String> { streams(&lib.join(f)).into_iter().map(|(c, _)| c).collect() };
@@ -395,7 +405,7 @@ fn fonts_and_subtitles_are_read_over_http() {
     };
     std::thread::spawn(move || p.convert(job));
     let offer = loop {
-        if let Some(o) = pool.worker_next("t", Duration::from_secs(1)) {
+        if let Some(o) = pool.worker_next("t", &[], Duration::from_secs(1)) {
             break o;
         }
     };
@@ -562,5 +572,117 @@ encode = {{ crf = 30, preset = "slower" }}
     );
     eprintln!("coordinator before:\n{first}\nafter:\n{log}\nworker:\n{w}");
     drop((worker, coordinator));
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn burning_goes_to_workers_with_fonts() {
+    if !has_ffmpeg() {
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("makeplay-lacks-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let lib = root.join("lib");
+    std::fs::create_dir_all(&lib).unwrap();
+    for name in ["a", "b", "c"] {
+        ffmpeg(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=1280x720:r=25:d=2",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            &lib.join(format!("{name}.mkv")).display().to_string(),
+        ]);
+        std::fs::write(
+            lib.join(format!("{name}.en.srt")),
+            "1\n00:00:00,000 --> 00:00:01,000\nHello\n",
+        )
+        .unwrap();
+    }
+    // a fontconfig without fonts
+    let bare = root.join("fonts.conf");
+    std::fs::write(
+        &bare,
+        format!(
+            "<?xml version=\"1.0\"?>\n<fontconfig><cachedir>{}</cachedir></fontconfig>\n",
+            root.join("fc-cache").display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(root.join("token"), "0123456789abcdef0123\n").unwrap();
+    let port = port();
+    std::fs::write(
+        root.join("makeplay.toml"),
+        format!(
+            r#"library = "lib"
+
+[coordinator]
+listen = "127.0.0.1:{port}"
+token_file = "token"
+local_jobs = 0
+
+[profiles.small]
+output_dir = "small"
+device = {{ containers = ["mp4"], video = [{{ codec = "h264", max_level = "3.0", max_bit_depth = 8, modes = [{{ max_width = 640, max_height = 480, max_fps = 30 }}] }}], audio = [] }}
+subtitles = {{ languages = ["en"] }}
+encode = {{ crf = 35, preset = "ultrafast" }}
+"#
+        ),
+    )
+    .unwrap();
+    let server = format!("http://127.0.0.1:{port}");
+    let worker = |name: &str, env: &[(&str, &Path)]| {
+        Running::start_with(
+            &[
+                "worker",
+                "--server",
+                &server,
+                "--token-file",
+                "token",
+                "--name",
+                name,
+            ],
+            &root,
+            env,
+        )
+    };
+    // the worker without fonts connects first and is always waiting
+    let coordinator = Running::start(&["-c", "makeplay.toml", "watch"], &root);
+    let bare_worker = worker("bare", &[("FONTCONFIG_FILE", &bare)]);
+    std::thread::sleep(Duration::from_secs(2));
+    let full_worker = worker("full", &[]);
+
+    let outputs: Vec<_> = ["a", "b", "c"]
+        .iter()
+        .map(|n| lib.join(format!("small/{n}.mp4")))
+        .collect();
+    let started = Instant::now();
+    while !outputs.iter().all(|o| o.exists()) {
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "{}\nbare:\n{}\nfull:\n{}",
+            coordinator.output(),
+            bare_worker.output(),
+            full_worker.output()
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let log = coordinator.output();
+    assert!(log.contains("worker bare: Arial falls back to"), "{log}");
+    assert!(
+        log.contains("worker bare gets only jobs it can do properly"),
+        "{log}"
+    );
+    assert_eq!(log.matches("converted on full").count(), 3, "{log}");
+    assert!(!log.contains("converting on bare"), "{log}");
+    assert!(
+        bare_worker
+            .output()
+            .contains("problem: Arial falls back to")
+    );
+    drop((bare_worker, full_worker, coordinator));
     std::fs::remove_dir_all(&root).unwrap();
 }

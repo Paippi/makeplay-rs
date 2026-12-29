@@ -8,11 +8,13 @@
 //! - `GET /v1/leases/<lease>/inputs/<n>/<name>`: an input, with range requests (FFmpeg reads
 //!   the source this way).
 //! - `GET /v1/leases/<lease>/files/<n>`: a prepared file.
-//! - `POST /v1/leases/<lease>/heartbeat`, `/release`, `/fail` (body: the error).
+//! - `POST /v1/leases/<lease>/heartbeat`, `/release`, `/fail` (body: the error),
+//!   `/warnings` (body: a JSON list, e.g. fonts that were replaced).
 //! - `PUT /v1/leases/<lease>/output` with `X-Makeplay-Size`: the output.
 //!
 //! A lease that's no longer the worker's gets 410 Gone.
 
+use crate::fonts::Lack;
 use crate::job::PROTOCOL;
 use crate::pool::{Offer, Pool};
 use serde::{Deserialize, Serialize};
@@ -30,6 +32,12 @@ pub const POLL: Duration = Duration::from_secs(25);
 pub struct Hello {
     pub protocol: u32,
     pub worker: String,
+    /// What the worker lacks: it gets no jobs that need it.
+    #[serde(default)]
+    pub lacks: Vec<Lack>,
+    /// The worker's own description of its problems, for the log.
+    #[serde(default)]
+    pub problems: Vec<String>,
 }
 
 /// Read the shared token from a file (its first line).
@@ -145,6 +153,16 @@ fn handle(mut request: Request, pool: &Pool, token: &str) {
                     pool.worker_failed(lease, error.trim().to_owned());
                     let _ = request.respond(status(200));
                 }
+                (Method::Post, ["warnings"]) => {
+                    let mut body = String::new();
+                    let _ = request
+                        .as_reader()
+                        .take(64 * 1024)
+                        .read_to_string(&mut body);
+                    let warnings: Vec<String> = serde_json::from_str(&body).unwrap_or_default();
+                    pool.worker_warnings(lease, &warnings);
+                    let _ = request.respond(status(200));
+                }
                 (Method::Put, ["output"]) => upload(request, pool, lease),
                 _ => {
                     let _ = request.respond(status(404));
@@ -189,7 +207,8 @@ fn next(mut request: Request, pool: &Pool) {
         let _ = request.respond(Response::from_string(message).with_status_code(409));
         return;
     }
-    match pool.worker_next(&hello.worker, POLL) {
+    pool.worker_problems(&hello.worker, &hello.problems);
+    match pool.worker_next(&hello.worker, &hello.lacks, POLL) {
         None => {
             let _ = request.respond(status(204));
         }

@@ -5,6 +5,7 @@
 //! seconds; when stopped (SIGTERM, Ctrl-C) it kills FFmpeg and gives the job back.
 
 use crate::coordinator::{Hello, POLL};
+use crate::fonts::{self, Problem};
 use crate::job::{Inputs, JobSpec, PROTOCOL, Step, dump_fonts, ffmpeg, last_lines, resolve};
 use crate::pool::Offer;
 use std::fs::File;
@@ -53,6 +54,8 @@ struct Client {
     agent: Agent,
     server: String,
     auth: String,
+    /// What this machine lacks, told to the coordinator with every request for a job.
+    problems: Vec<Problem>,
 }
 
 impl Client {
@@ -73,6 +76,8 @@ impl Client {
         let hello = Hello {
             protocol: PROTOCOL,
             worker: name.to_owned(),
+            lacks: self.problems.iter().map(|p| p.lack).collect(),
+            problems: self.problems.iter().map(|p| p.message.clone()).collect(),
         };
         let mut response = self
             .agent
@@ -153,7 +158,11 @@ pub fn run(opts: WorkerOptions) -> Result<(), String> {
         agent: Agent::new_with_config(config),
         server: opts.server.trim_end_matches('/').to_owned(),
         auth: format!("Bearer {}", opts.token),
+        problems: fonts::check(),
     });
+    for p in &client.problems {
+        println!("problem: {}", p.message);
+    }
 
     println!("worker {}: taking jobs from {}", opts.name, client.server);
     let mut failures = 0u32;
@@ -200,6 +209,8 @@ pub fn run(opts: WorkerOptions) -> Result<(), String> {
     let bye = serde_json::to_string(&Hello {
         protocol: PROTOCOL,
         worker: opts.name.clone(),
+        lacks: vec![],
+        problems: vec![],
     })
     .expect("serializes");
     let _ = client.post("bye", &bye);
@@ -274,7 +285,8 @@ fn work(client: &Client, offer: Offer) {
 
 /// How a supervised FFmpeg run ended.
 enum Ended {
-    Done,
+    /// With libass's font choices from the log.
+    Done(String),
     Failed(String),
     /// The coordinator took the job back.
     TakenBack,
@@ -300,11 +312,13 @@ fn supervise(
     };
     loop {
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            // let the reader thread finish
+            std::thread::sleep(Duration::from_millis(100));
+            let log = stderr.lock().unwrap_or_else(|e| e.into_inner());
             if status.success() {
-                return Ok(Ended::Done);
+                return Ok(Ended::Done(log.fonts.join("\n")));
             }
-            let text = stderr.lock().map(|s| last_lines(&s)).unwrap_or_default();
-            return Ok(Ended::Failed(text));
+            return Ok(Ended::Failed(last_lines(&log.tail)));
         }
         if stopping() {
             kill(&mut child);
@@ -402,7 +416,7 @@ fn convert(client: &Client, lease: u64, job: &JobSpec) -> Result<bool, String> {
             Step::Ffmpeg(args) => {
                 let cmd = ffmpeg(&resolve(args, &inputs, ""), &dir.0);
                 match supervise(client, lease, cmd, &mut beats)? {
-                    Ended::Done => {}
+                    Ended::Done(_) => {}
                     Ended::Failed(e) => return Err(format!("can't prepare subtitles: {e}")),
                     Ended::TakenBack => return Ok(false),
                 }
@@ -416,7 +430,16 @@ fn convert(client: &Client, lease: u64, job: &JobSpec) -> Result<bool, String> {
     let output = format!("output.{}", job.output_ext);
     let cmd = ffmpeg(&resolve(&job.args, &inputs, &output), &dir.0);
     match supervise(client, lease, cmd, &mut beats)? {
-        Ended::Done => {}
+        Ended::Done(fonts) => {
+            let warnings = fonts::substitutions(&fonts, &dir.0.join("fonts"));
+            if !warnings.is_empty() {
+                for w in &warnings {
+                    println!("{}: {w}", job.label);
+                }
+                let body = serde_json::to_string(&warnings).expect("serializes");
+                let _ = client.post(&format!("leases/{lease}/warnings"), &body);
+            }
+        }
         Ended::Failed(e) => return Err(format!("ffmpeg failed: {e}")),
         Ended::TakenBack => return Ok(false),
     }
@@ -435,21 +458,42 @@ fn convert(client: &Client, lease: u64, job: &JobSpec) -> Result<bool, String> {
     }
 }
 
-/// Read a child's stderr in the background, keeping the last 64 KiB.
-fn collect(child: &mut Child) -> Arc<Mutex<Vec<u8>>> {
-    let buf = Arc::new(Mutex::new(Vec::new()));
+/// What's kept of a child's error output.
+#[derive(Default)]
+struct Captured {
+    /// The last 64 KiB.
+    tail: Vec<u8>,
+    /// Every line with libass's font choices.
+    fonts: Vec<String>,
+}
+
+/// Read a child's stderr in the background.
+fn collect(child: &mut Child) -> Arc<Mutex<Captured>> {
+    let buf = Arc::new(Mutex::new(Captured::default()));
     if let Some(mut stderr) = child.stderr.take() {
         let buf = Arc::clone(&buf);
         std::thread::spawn(move || {
             let mut chunk = [0u8; 4096];
+            let mut line = Vec::new();
             while let Ok(n) = stderr.read(&mut chunk) {
                 if n == 0 {
                     break;
                 }
                 let mut b = buf.lock().unwrap_or_else(|e| e.into_inner());
-                b.extend_from_slice(&chunk[..n]);
-                let excess = b.len().saturating_sub(64 * 1024);
-                b.drain(..excess);
+                b.tail.extend_from_slice(&chunk[..n]);
+                let excess = b.tail.len().saturating_sub(64 * 1024);
+                b.tail.drain(..excess);
+                for &c in &chunk[..n] {
+                    if c == b'\n' || c == b'\r' {
+                        let text = String::from_utf8_lossy(&line);
+                        if text.contains("fontselect:") && b.fonts.len() < 2000 {
+                            b.fonts.push(text.into_owned());
+                        }
+                        line.clear();
+                    } else if line.len() < 4096 {
+                        line.push(c);
+                    }
+                }
             }
         });
     }
@@ -466,6 +510,7 @@ mod tests {
             agent: Agent::new_with_defaults(),
             server: "http://srv:8740".into(),
             auth: "Bearer t".into(),
+            problems: vec![],
         };
         let spec = JobSpec {
             args: vec![],
