@@ -1,0 +1,407 @@
+//! `makeplay worker`: convert jobs for a coordinator while this machine is on (ADR-0012).
+//!
+//! The worker asks the coordinator for a job, downloads the prepared files, runs FFmpeg
+//! with the source read over HTTP, and uploads the result. It sends a heartbeat every 10
+//! seconds; when stopped (SIGTERM, Ctrl-C) it kills FFmpeg and gives the job back.
+
+use crate::coordinator::{Hello, POLL};
+use crate::job::{JobSpec, PROTOCOL, last_lines};
+use crate::pool::Offer;
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use ureq::Agent;
+
+const HEARTBEAT: Duration = Duration::from_secs(10);
+
+static STOP: AtomicBool = AtomicBool::new(false);
+
+fn stopping() -> bool {
+    STOP.load(Ordering::Relaxed)
+}
+
+/// Sleep up to `d`, waking early when stopping.
+fn nap(d: Duration) {
+    let until = Instant::now() + d;
+    while !stopping() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+pub struct WorkerOptions {
+    /// The coordinator, e.g. `http://192.168.0.2:8740`.
+    pub server: String,
+    pub token: String,
+    /// This worker's name in the coordinator's log.
+    pub name: String,
+}
+
+enum AskError {
+    /// Wrong token or version: retrying won't help.
+    Fatal(String),
+    Again(String),
+}
+
+struct Client {
+    agent: Agent,
+    server: String,
+    auth: String,
+}
+
+impl Client {
+    fn url(&self, path: &str) -> String {
+        format!("{}/v1/{path}", self.server)
+    }
+
+    fn post(&self, path: &str, body: &str) -> Result<u16, String> {
+        self.agent
+            .post(self.url(path))
+            .header("Authorization", &self.auth)
+            .send(body)
+            .map(|r| r.status().as_u16())
+            .map_err(|e| e.to_string())
+    }
+
+    fn ask(&self, name: &str) -> Result<Option<Offer>, AskError> {
+        let hello = Hello {
+            protocol: PROTOCOL,
+            worker: name.to_owned(),
+        };
+        let mut response = self
+            .agent
+            .post(self.url("next"))
+            .header("Authorization", &self.auth)
+            .send_json(&hello)
+            .map_err(|e| AskError::Again(e.to_string()))?;
+        match response.status().as_u16() {
+            200 => response
+                .body_mut()
+                .read_json()
+                .map(Some)
+                .map_err(|e| AskError::Again(format!("bad job: {e}"))),
+            204 => Ok(None),
+            401 => Err(AskError::Fatal("the coordinator rejected the token".into())),
+            409 => Err(AskError::Fatal(
+                response
+                    .body_mut()
+                    .read_to_string()
+                    .unwrap_or_else(|_| "protocol mismatch".into()),
+            )),
+            s => Err(AskError::Again(format!("HTTP {s}"))),
+        }
+    }
+
+    fn download(&self, path: &str, to: &Path) -> Result<(), String> {
+        let mut response = self
+            .agent
+            .get(self.url(path))
+            .header("Authorization", &self.auth)
+            .call()
+            .map_err(|e| e.to_string())?;
+        if response.status() != 200 {
+            return Err(format!("HTTP {}", response.status()));
+        }
+        if let Some(dir) = to.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        let mut file = File::create(to).map_err(|e| e.to_string())?;
+        std::io::copy(&mut response.body_mut().as_reader(), &mut file)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    /// Upload the output. `Ok(false)`: the job isn't ours any more.
+    fn upload(&self, lease: u64, file: &Path) -> Result<bool, String> {
+        let f = File::open(file).map_err(|e| e.to_string())?;
+        let size = f.metadata().map_err(|e| e.to_string())?.len();
+        let mut response = self
+            .agent
+            .put(self.url(&format!("leases/{lease}/output")))
+            .header("Authorization", &self.auth)
+            .header("X-Makeplay-Size", size.to_string())
+            .send(f)
+            .map_err(|e| e.to_string())?;
+        match response.status().as_u16() {
+            200 => Ok(true),
+            410 => Ok(false),
+            s => Err(format!(
+                "HTTP {s}: {}",
+                response.body_mut().read_to_string().unwrap_or_default()
+            )),
+        }
+    }
+}
+
+/// Ask for and convert jobs until stopped.
+pub fn run(opts: WorkerOptions) -> Result<(), String> {
+    ctrlc::set_handler(|| STOP.store(true, Ordering::Relaxed))
+        .map_err(|e| format!("can't handle signals: {e}"))?;
+    let config = Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_per_read(Some(POLL + Duration::from_secs(35)))
+        .timeout_per_write(Some(Duration::from_secs(60)))
+        .build();
+    let client = Client {
+        agent: Agent::new_with_config(config),
+        server: opts.server.trim_end_matches('/').to_owned(),
+        auth: format!("Bearer {}", opts.token),
+    };
+
+    println!("worker {}: taking jobs from {}", opts.name, client.server);
+    let mut failures = 0u32;
+    while !stopping() {
+        match client.ask(&opts.name) {
+            Ok(offer) => {
+                if failures > 0 {
+                    println!("connected to the coordinator again");
+                }
+                failures = 0;
+                if let Some(offer) = offer {
+                    work(&client, offer);
+                }
+            }
+            Err(AskError::Fatal(e)) => return Err(e),
+            Err(AskError::Again(e)) => {
+                if failures == 0 {
+                    println!("can't reach the coordinator ({e}); retrying");
+                }
+                failures += 1;
+                nap(Duration::from_secs((5 * u64::from(failures)).min(60)));
+            }
+        }
+    }
+    println!("stopped");
+    Ok(())
+}
+
+/// Percent-encode a file name for a URL path.
+fn encode(name: &str) -> String {
+    name.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// The FFmpeg arguments for `spec` on this worker: inputs as URLs on the coordinator, read
+/// with the token and reconnecting after network errors.
+fn worker_args(spec: &JobSpec, client: &Client, lease: u64, output: &str) -> Vec<String> {
+    let resolved = spec.resolve(
+        |n| {
+            let name = spec.inputs.get(n).map(String::as_str).unwrap_or("input");
+            client.url(&format!("leases/{lease}/inputs/{n}/{}", encode(name)))
+        },
+        output,
+    );
+    let mut args = Vec::with_capacity(resolved.len() + 16);
+    let mut iter = resolved.into_iter().peekable();
+    while let Some(a) = iter.next() {
+        let next_is_ours = iter.peek().is_some_and(|n| n.starts_with(&client.server));
+        if a == "-i" && next_is_ours {
+            args.extend(
+                [
+                    "-headers",
+                    &format!("Authorization: {}\r\n", client.auth),
+                    "-reconnect",
+                    "1",
+                    "-reconnect_on_network_error",
+                    "1",
+                    "-reconnect_delay_max",
+                    "30",
+                ]
+                .map(String::from),
+            );
+        }
+        args.push(a);
+    }
+    args
+}
+
+/// A working directory removed on drop.
+struct WorkDir(PathBuf);
+
+impl Drop for WorkDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn work(client: &Client, offer: Offer) {
+    let Offer { lease, job } = offer;
+    let started = Instant::now();
+    println!("converting {}", job.label);
+    match convert(client, lease, &job) {
+        Ok(true) => println!(
+            "done in {}: {}",
+            crate::report::duration(started.elapsed()),
+            job.label
+        ),
+        Ok(false) => println!("the coordinator took {} back", job.label),
+        Err(e) if stopping() => {
+            let _ = client.post(&format!("leases/{lease}/release"), "");
+            println!("stopping: gave {} back ({e})", job.label);
+        }
+        Err(e) => {
+            println!("FAILED {}: {e}", job.label);
+            let _ = client.post(&format!("leases/{lease}/fail"), &e);
+        }
+    }
+}
+
+/// Convert and upload. `Ok(false)`: the coordinator took the job back.
+fn convert(client: &Client, lease: u64, job: &JobSpec) -> Result<bool, String> {
+    job.validate()?;
+    let dir = WorkDir(
+        std::env::temp_dir().join(format!("makeplay-worker-{}-{lease}", std::process::id())),
+    );
+    let _ = std::fs::remove_dir_all(&dir.0);
+    std::fs::create_dir_all(&dir.0)
+        .map_err(|e| format!("can't create {}: {e}", dir.0.display()))?;
+    for (n, f) in job.files.iter().enumerate() {
+        client
+            .download(&format!("leases/{lease}/files/{n}"), &dir.0.join(f))
+            .map_err(|e| format!("can't download {f}: {e}"))?;
+    }
+
+    let output = format!("output.{}", job.output_ext);
+    let mut child = Command::new("ffmpeg")
+        .args(worker_args(job, client, lease, &output))
+        .current_dir(&dir.0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("can't run ffmpeg: {e}"))?;
+    let stderr = collect(&mut child);
+
+    let mut last_beat = Instant::now();
+    let mut unreachable_since: Option<Instant> = None;
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            break status;
+        }
+        if stopping() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("stopped".into());
+        }
+        if last_beat.elapsed() >= HEARTBEAT {
+            last_beat = Instant::now();
+            match client.post(&format!("leases/{lease}/heartbeat"), "") {
+                Ok(200) => unreachable_since = None,
+                Ok(410) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Ok(false);
+                }
+                _ => {
+                    // A short outage is fine: FFmpeg reconnects too. After the lease would
+                    // have expired, the job is someone else's.
+                    let since = *unreachable_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= crate::pool::LEASE {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err("lost the coordinator".into());
+                    }
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    };
+    if !status.success() {
+        let text = stderr.lock().map(|s| last_lines(&s)).unwrap_or_default();
+        return Err(format!("ffmpeg failed: {text}"));
+    }
+
+    let file = dir.0.join(&output);
+    let mut attempt = 0;
+    loop {
+        match client.upload(lease, &file) {
+            Ok(ours) => return Ok(ours),
+            Err(e) if attempt < 3 && !stopping() => {
+                attempt += 1;
+                println!("upload failed ({e}), retrying");
+                nap(Duration::from_secs(10));
+            }
+            Err(e) => return Err(format!("can't upload: {e}")),
+        }
+    }
+}
+
+/// Read a child's stderr in the background, keeping the last 64 KiB.
+fn collect(child: &mut Child) -> Arc<Mutex<Vec<u8>>> {
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    if let Some(mut stderr) = child.stderr.take() {
+        let buf = Arc::clone(&buf);
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = stderr.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                let mut b = buf.lock().unwrap_or_else(|e| e.into_inner());
+                b.extend_from_slice(&chunk[..n]);
+                let excess = b.len().saturating_sub(64 * 1024);
+                b.drain(..excess);
+            }
+        });
+    }
+    buf
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inputs_become_urls() {
+        let client = Client {
+            agent: Agent::new_with_defaults(),
+            server: "http://srv:8740".into(),
+            auth: "Bearer t".into(),
+        };
+        let spec = JobSpec {
+            args: [
+                "-y", "-i", "@input0", "-i", "@input1", "-f", "mp4", "@output",
+            ]
+            .map(String::from)
+            .to_vec(),
+            inputs: vec!["Fire Force 01.mkv".into(), "a.en.srt".into()],
+            files: vec![],
+            output_ext: "mp4".into(),
+            label: String::new(),
+        };
+        let args = worker_args(&spec, &client, 7, "output.mp4");
+        let http = [
+            "-headers",
+            "Authorization: Bearer t\r\n",
+            "-reconnect",
+            "1",
+            "-reconnect_on_network_error",
+            "1",
+            "-reconnect_delay_max",
+            "30",
+        ];
+        let mut want = vec!["-y"];
+        want.extend(http);
+        want.extend([
+            "-i",
+            "http://srv:8740/v1/leases/7/inputs/0/Fire%20Force%2001.mkv",
+        ]);
+        want.extend(http);
+        want.extend([
+            "-i",
+            "http://srv:8740/v1/leases/7/inputs/1/a.en.srt",
+            "-f",
+            "mp4",
+            "output.mp4",
+        ]);
+        assert_eq!(args, want);
+    }
+}

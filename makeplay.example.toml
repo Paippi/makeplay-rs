@@ -35,3 +35,10 @@ max_audio_channels = 6
 prefer = "resolution"       # or "frame_rate": for videos beyond the device's limits,
                             # keep the resolution (1080p60 -> 1080p30) or the frame rate
                             # (1080p60 -> 720p60, when the device has a 720p60 mode)
+
+# Let other machines convert while they're on (makeplay watch only): they run
+#   makeplay worker --server http://<this machine>:8740 --token-file <copy of the token>
+# [coordinator]
+# listen = "0.0.0.0:8740"     # keep this port to your home network (firewall)
+# token_file = "worker-token" # shared secret, at least 16 characters: openssl rand -hex 24
+# local_jobs = 1              # conversions this machine still runs itself; 0 = workers only

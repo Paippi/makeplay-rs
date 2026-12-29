@@ -13,8 +13,9 @@ record that supersedes the old one. Copy [`template.md`](template.md) to
 | [0004](0004-encoding-decisions.md) | How conversions are encoded | Accepted |
 | [0005](0005-configuration.md) | Configuration: profiles of device, choices and encoding | Accepted |
 | [0006](0006-running-and-change-detection.md) | Running plans and detecting changes | Accepted |
-| [0007](0007-watch-mode.md) | Watch mode: settled events plus periodic rescans | Accepted |
+| [0007](0007-watch-mode.md) | Watch mode: settled events plus periodic rescans | Accepted, amended by 0012 |
 | [0008](0008-subtitle-only-updates.md) | Subtitle-only changes remux the previous output | Accepted |
 | [0009](0009-adopting-existing-outputs.md) | Adopting existing outputs | Accepted |
 | [0010](0010-embedding-subtitles-into-originals.md) | Embedding subtitles into originals (opt-in) | Accepted |
 | [0011](0011-subtitle-files-next-to-links.md) | Subtitle files next to linked videos | Accepted |
+| [0012](0012-workers.md) | Workers: other machines convert over HTTP while they're online | Accepted |

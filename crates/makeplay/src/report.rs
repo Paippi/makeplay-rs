@@ -193,3 +193,13 @@ fn shell_words(args: Vec<std::ffi::OsString>) -> String {
         .collect::<Vec<_>>()
         .join(" ")
 }
+
+/// `42s`, `3m 5s` or `2h 10m`.
+pub fn duration(d: std::time::Duration) -> String {
+    let s = d.as_secs();
+    match s {
+        0..60 => format!("{s}s"),
+        60..3600 => format!("{}m {}s", s / 60, s % 60),
+        _ => format!("{}h {}m", s / 3600, s / 60 % 60),
+    }
+}

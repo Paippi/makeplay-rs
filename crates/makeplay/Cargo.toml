@@ -16,3 +16,6 @@ thiserror.workspace = true
 toml.workspace = true
 notify = "9"
 clap = { version = "4", features = ["derive", "env"] }
+tiny_http = { version = "0.12", default-features = false }
+ureq = { version = "3", default-features = false, features = ["json"] }
+ctrlc = { version = "3", features = ["termination"] }

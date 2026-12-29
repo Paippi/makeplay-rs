@@ -1,0 +1,37 @@
+# systemd user service for a makeplay worker: converts for the coordinator (makeplay watch
+# with a [coordinator] section) whenever you're logged in. See ADR-0012.
+#
+#   cargo install --path crates/makeplay          # installs ~/.cargo/bin/makeplay
+#   mkdir -p ~/.config/systemd/user ~/.config/makeplay
+#   cp contrib/makeplay-worker.service ~/.config/systemd/user/
+#   # copy the coordinator's token file to ~/.config/makeplay/worker-token, then:
+#   chmod 600 ~/.config/makeplay/worker-token
+#   echo MAKEPLAY_SERVER=http://192.168.0.2:8740 > ~/.config/makeplay/worker.env   # your server
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now makeplay-worker
+#   journalctl --user -u makeplay-worker -f
+#
+# Stopping it (or shutting down) gives the current job back to the coordinator.
+
+[Unit]
+Description=makeplay worker: convert videos for the coordinator
+After=network-online.target
+
+[Service]
+EnvironmentFile=%h/.config/makeplay/worker.env
+Environment=MAKEPLAY_TOKEN_FILE=%h/.config/makeplay/worker-token
+# ffmpeg from the system
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.cargo/bin/makeplay worker
+# Encoding uses every core: keep the desktop responsive. Raise CPUWeight (or remove
+# these) to convert faster at the expense of whatever else you're doing.
+Nice=10
+CPUWeight=20
+IOSchedulingClass=idle
+Restart=on-failure
+RestartSec=30
+# Time to kill FFmpeg and hand the job back.
+TimeoutStopSec=20
+
+[Install]
+WantedBy=default.target
