@@ -13,11 +13,15 @@ helping out with conversions while they're on (`makeplay worker`).
 ## Try it
 
 ```
-cp makeplay.example.toml makeplay.toml   # set library and profiles
+mkdir -p ~/.config/makeplay
+cp makeplay.example.toml ~/.config/makeplay/makeplay.toml   # set library and profiles
 cargo run --release -p makeplay -- plan                  # what would be done
 cargo run --release -p makeplay -- plan --commands movie.mkv
 cargo run --release -p makeplay -- run                   # do it
 ```
+
+makeplay reads `makeplay.toml` from the current folder if there is one, otherwise
+`~/.config/makeplay/makeplay.toml`; `--config` (or `MAKEPLAY_CONFIG`) names another.
 
 `run` links videos that play as they are and converts the rest, one at a time. Running it
 again only handles videos that are new or changed since the last run (see

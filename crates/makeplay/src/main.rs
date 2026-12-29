@@ -20,9 +20,10 @@ use std::time::Duration;
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
-    /// Configuration file.
-    #[arg(short, long, env = "MAKEPLAY_CONFIG", default_value = "makeplay.toml")]
-    config: PathBuf,
+    /// Configuration file [default: ./makeplay.toml if it exists, otherwise
+    /// ~/.config/makeplay/makeplay.toml]
+    #[arg(short, long, env = "MAKEPLAY_CONFIG")]
+    config: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -102,7 +103,8 @@ fn main() -> ExitCode {
     {
         return worker(server, &token_file, name);
     }
-    let config = match Config::load(&cli.config) {
+    let path = cli.config.unwrap_or_else(default_config);
+    let config = match Config::load(&path) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("error: {e}");
@@ -232,6 +234,20 @@ fn main() -> ExitCode {
             }
         }
     }
+}
+
+/// `makeplay.toml` in the current folder if there is one, otherwise the user's
+/// `$XDG_CONFIG_HOME/makeplay/makeplay.toml` (`~/.config/makeplay/makeplay.toml`).
+fn default_config() -> PathBuf {
+    let here = PathBuf::from("makeplay.toml");
+    if here.exists() {
+        return here;
+    }
+    let config_home = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
+    config_home.map_or(here, |d| d.join("makeplay/makeplay.toml"))
 }
 
 /// The given files, or every video in the library.
