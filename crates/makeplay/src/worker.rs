@@ -146,22 +146,41 @@ pub fn run(opts: WorkerOptions) -> Result<(), String> {
         .timeout_per_read(Some(POLL + Duration::from_secs(35)))
         .timeout_per_write(Some(Duration::from_secs(60)))
         .build();
-    let client = Client {
+    let client = Arc::new(Client {
         agent: Agent::new_with_config(config),
         server: opts.server.trim_end_matches('/').to_owned(),
         auth: format!("Bearer {}", opts.token),
-    };
+    });
 
     println!("worker {}: taking jobs from {}", opts.name, client.server);
     let mut failures = 0u32;
     while !stopping() {
-        match client.ask(&opts.name) {
+        // Ask in the background, so stopping doesn't wait for the long poll to end.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (c, name) = (Arc::clone(&client), opts.name.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(c.ask(&name));
+        });
+        let answer = loop {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(a) => break Some(a),
+                Err(_) if stopping() => break None,
+                Err(_) => {}
+            }
+        };
+        let Some(answer) = answer else { break };
+        match answer {
             Ok(offer) => {
                 if failures > 0 {
                     println!("connected to the coordinator again");
                 }
                 failures = 0;
                 if let Some(offer) = offer {
+                    // the coordinator may have offered a job just as we were stopped
+                    if stopping() {
+                        let _ = client.post(&format!("leases/{}/release", offer.lease), "");
+                        break;
+                    }
                     work(&client, offer);
                 }
             }
@@ -175,6 +194,12 @@ pub fn run(opts: WorkerOptions) -> Result<(), String> {
             }
         }
     }
+    let bye = serde_json::to_string(&Hello {
+        protocol: PROTOCOL,
+        worker: opts.name.clone(),
+    })
+    .expect("serializes");
+    let _ = client.post("bye", &bye);
     println!("stopped");
     Ok(())
 }
