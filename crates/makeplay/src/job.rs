@@ -73,9 +73,41 @@ pub struct Job {
     pub work: PathBuf,
     /// Where the output goes (the hidden partial file).
     pub output: PathBuf,
+    /// How to finish the job if its result arrives after a restart, when nobody's waiting
+    /// for it (ADR-0012).
+    pub finish: Option<Finish>,
+}
+
+/// Putting a finished output in place and recording it, as a run would have.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Finish {
+    /// The final output, which the partial file is renamed to.
+    pub output: PathBuf,
+    /// The state file to write, and its contents.
+    pub state_file: PathBuf,
+    pub state: String,
+}
+
+impl Finish {
+    pub fn apply(&self, partial: &Path) -> Result<(), String> {
+        std::fs::rename(partial, &self.output)
+            .map_err(|e| format!("can't create {}: {e}", self.output.display()))?;
+        if let Some(dir) = self.state_file.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(&self.state_file, &self.state)
+            .map_err(|e| format!("can't save state {}: {e}", self.state_file.display()))
+    }
 }
 
 impl Job {
+    /// What makes two jobs the same: the command, the inputs, and the source's identity
+    /// and result (in `finish`). A job matching one restored after a restart can take
+    /// over its worker's conversion.
+    pub fn key(&self) -> String {
+        serde_json::to_string(&(&self.spec, &self.inputs, &self.finish)).expect("serializes")
+    }
+
     /// Run the job on this machine.
     pub fn run_here(&self) -> Result<(), String> {
         // FFmpeg runs in the working directory, so relative paths (a library given

@@ -93,7 +93,9 @@ The worker needs FFmpeg (with libx264, and libass for burning in subtitles) and 
 mentioned above, but no configuration, no copy of the library and no network share: it
 reads the video from the coordinator over HTTP and sends the result back. While it's
 connected, the server and the worker convert side by side; when it goes away mid-job
-(shut down, Ctrl-C), the job goes back to the queue and is started again elsewhere. A
+(shut down, Ctrl-C), the job goes back to the queue and is started again elsewhere.
+Restarting the server doesn't interrupt workers: they carry on, and the server picks
+their jobs up again. A
 job that fails on a worker is retried on the server. `contrib/makeplay-worker.service`
 runs a worker whenever you're logged in. See ADR-0012 for the details.
 

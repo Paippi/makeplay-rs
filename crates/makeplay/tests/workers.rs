@@ -391,6 +391,7 @@ fn fonts_and_subtitles_are_read_over_http() {
         inputs: vec![video.clone()],
         work: work.clone(),
         output: root.join("out.mkv"),
+        finish: None,
     };
     std::thread::spawn(move || p.convert(job));
     let offer = loop {
@@ -439,4 +440,127 @@ fn fonts_and_subtitles_are_read_over_http() {
     assert!(dump_fonts(&url, &[], &root.join("nofonts")).is_err());
     pool.worker_release(offer.lease);
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_worker_carries_on_through_a_coordinator_restart() {
+    if !has_ffmpeg() {
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("makeplay-restart-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let lib = root.join("lib");
+    std::fs::create_dir_all(&lib).unwrap();
+    // long enough to restart the coordinator while the worker converts it
+    ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=s=1280x720:r=25:d=60",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=d=60",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        &lib.join("long.mkv").display().to_string(),
+    ]);
+    std::fs::write(root.join("token"), "0123456789abcdef0123\n").unwrap();
+    let port = port();
+    std::fs::write(
+        root.join("makeplay.toml"),
+        format!(
+            r#"library = "lib"
+
+[coordinator]
+listen = "127.0.0.1:{port}"
+token_file = "token"
+local_jobs = 0
+
+[profiles.small]
+output_dir = "small"
+device = {{ containers = ["mp4"], video = [{{ codec = "h264", max_level = "3.0", max_bit_depth = 8, modes = [{{ max_width = 640, max_height = 480, max_fps = 30 }}] }}], audio = [{{ codec = "aac", max_channels = 2 }}] }}
+encode = {{ crf = 30, preset = "slower" }}
+"#
+        ),
+    )
+    .unwrap();
+
+    let coordinator = Running::start(&["-c", "makeplay.toml", "watch"], &root);
+    let server = format!("http://127.0.0.1:{port}");
+    let worker = Running::start(
+        &[
+            "worker",
+            "--server",
+            &server,
+            "--token-file",
+            "token",
+            "--name",
+            "pc",
+        ],
+        &root,
+    );
+    let wait_for = |what: &dyn Fn() -> bool, secs: u64, context: &dyn Fn() -> String| {
+        let started = Instant::now();
+        while !what() {
+            assert!(
+                started.elapsed() < Duration::from_secs(secs),
+                "{}",
+                context()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    wait_for(
+        &|| worker.output().contains("converting long.mkv"),
+        30,
+        &|| worker.output(),
+    );
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(
+        std::fs::read_dir(root.join("worker-jobs")).unwrap().count(),
+        1
+    );
+
+    // restart the coordinator in the middle of the conversion
+    let first = coordinator.output();
+    drop(coordinator);
+    // longer than a heartbeat, so the worker notices; FFmpeg waits for its input
+    std::thread::sleep(Duration::from_secs(12));
+    let coordinator = Running::start(&["-c", "makeplay.toml", "watch"], &root);
+
+    let output = lib.join("small/long.mp4");
+    wait_for(&|| output.exists(), 120, &|| {
+        format!(
+            "coordinator before:\n{first}\nafter:\n{}\nworker:\n{}",
+            coordinator.output(),
+            worker.output()
+        )
+    });
+    let log = coordinator.output();
+    let w = worker.output();
+    assert!(log.contains("still converting it"), "{log}");
+    assert!(
+        log.contains("continuing on pc") || log.contains("finished after a restart"),
+        "{log}"
+    );
+    assert!(!w.contains("took") && !w.contains("FAILED"), "{w}");
+    assert_eq!(w.matches("converting long.mkv").count(), 1, "{w}");
+    assert!(w.contains("the coordinator is back; carrying on"), "{w}");
+    // recorded as done, and not converted again
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(lib.join("small/.makeplay/long.mkv.json").exists());
+    assert_eq!(
+        std::fs::read_dir(root.join("worker-jobs")).unwrap().count(),
+        0
+    );
+    eprintln!("coordinator before:\n{first}\nafter:\n{log}\nworker:\n{w}");
+    drop((worker, coordinator));
+    std::fs::remove_dir_all(&root).unwrap();
 }

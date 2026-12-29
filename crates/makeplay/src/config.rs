@@ -67,6 +67,7 @@ struct RawCoordinator {
     token_file: PathBuf,
     #[serde(default = "one")]
     local_jobs: usize,
+    jobs_dir: Option<PathBuf>,
 }
 
 fn one() -> usize {
@@ -186,6 +187,8 @@ pub struct Coordinator {
     pub token_file: PathBuf,
     /// Conversions this machine runs itself at the same time (0: workers only).
     pub local_jobs: usize,
+    /// Where jobs handed to workers are saved, to carry on after a restart.
+    pub jobs_dir: PathBuf,
 }
 
 /// One output target: a device, where its files go, and how to choose and encode.
@@ -344,6 +347,9 @@ impl Config {
                 listen: c.listen,
                 token_file: base.join(expand_home(&c.token_file)?),
                 local_jobs: c.local_jobs,
+                jobs_dir: base.join(expand_home(
+                    c.jobs_dir.as_deref().unwrap_or(Path::new("worker-jobs")),
+                )?),
             }),
         };
         Ok(Config {
@@ -487,5 +493,6 @@ mod tests {
         assert_eq!(co.listen, "0.0.0.0:8740");
         assert_eq!(co.token_file, Path::new("/srv/cfg/token"));
         assert_eq!(co.local_jobs, 1);
+        assert_eq!(co.jobs_dir, Path::new("/srv/cfg/worker-jobs"));
     }
 }

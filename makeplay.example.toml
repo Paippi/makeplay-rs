@@ -42,3 +42,5 @@ prefer = "resolution"       # or "frame_rate": for videos beyond the device's li
 # listen = "0.0.0.0:8740"     # keep this port to your home network (firewall)
 # token_file = "worker-token" # shared secret, at least 16 characters: openssl rand -hex 24
 # local_jobs = 1              # conversions this machine still runs itself; 0 = workers only
+# jobs_dir = "worker-jobs"    # where jobs handed to workers are kept, so a restart of this
+                              # machine doesn't interrupt them

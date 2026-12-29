@@ -17,6 +17,9 @@ use std::time::{Duration, Instant};
 use ureq::Agent;
 
 const HEARTBEAT: Duration = Duration::from_secs(10);
+/// How long to carry on while the coordinator can't be reached (it's restarting, say).
+/// It remembers handed-out jobs across restarts, so the work isn't lost.
+const OUTAGE: Duration = Duration::from_secs(300);
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -230,8 +233,9 @@ fn input_options(client: &Client) -> Vec<String> {
         "1",
         "-reconnect_on_network_error",
         "1",
+        // waits of 1, 2, 4 ... 128 s: over four minutes in all, enough for a restart
         "-reconnect_delay_max",
-        "30",
+        "128",
     ]
     .map(String::from)
     .to_vec()
@@ -348,15 +352,20 @@ impl Heartbeats {
         self.last = Instant::now();
         match client.post(&format!("leases/{lease}/heartbeat"), "") {
             Ok(200) => {
-                self.unreachable_since = None;
+                if self.unreachable_since.take().is_some() {
+                    println!("the coordinator is back; carrying on");
+                }
                 Beat::Ok
             }
             Ok(410) => Beat::Gone,
             _ => {
-                // A short outage is fine: FFmpeg reconnects too. After the lease would
-                // have expired, the job is someone else's.
-                let since = *self.unreachable_since.get_or_insert_with(Instant::now);
-                if since.elapsed() >= crate::pool::LEASE {
+                // The coordinator may be restarting: it keeps the job, and FFmpeg
+                // reconnects too. A long outage means it's gone.
+                let since = *self.unreachable_since.get_or_insert_with(|| {
+                    println!("can't reach the coordinator; carrying on for now");
+                    Instant::now()
+                });
+                if since.elapsed() >= OUTAGE {
                     Beat::Lost
                 } else {
                     Beat::Ok
@@ -413,12 +422,11 @@ fn convert(client: &Client, lease: u64, job: &JobSpec) -> Result<bool, String> {
     }
 
     let file = dir.0.join(&output);
-    let mut attempt = 0;
+    let started = Instant::now();
     loop {
         match client.upload(lease, &file) {
             Ok(ours) => return Ok(ours),
-            Err(e) if attempt < 3 && !stopping() => {
-                attempt += 1;
+            Err(e) if started.elapsed() < OUTAGE && !stopping() => {
                 println!("upload failed ({e}), retrying");
                 nap(Duration::from_secs(10));
             }

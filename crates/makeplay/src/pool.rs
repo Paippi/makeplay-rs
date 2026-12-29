@@ -4,8 +4,13 @@
 //! for jobs through the coordinator's HTTP server, which calls the `worker_*` methods. A
 //! job handed to a worker is leased: it goes back to the queue when the worker stops
 //! sending heartbeats, gives it back, or (if its FFmpeg fails) is converted here instead.
+//!
+//! Leased jobs are saved in the jobs folder, so after a restart the coordinator still
+//! knows them: their workers carry on, and the job is matched up again when the scan
+//! gets to its video, or finished here if the result arrives first.
 
-use crate::job::{Job, JobSpec};
+use crate::job::{Finish, Job, JobSpec};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -43,6 +48,20 @@ struct Entry {
     state: State,
     /// A worker failed it: only this machine may try now.
     here_only: bool,
+    /// A video's run is waiting for it. Jobs restored after a restart have no owner until
+    /// the scan gets to their video.
+    owned: bool,
+}
+
+/// A leased job, as saved in the jobs folder.
+#[derive(Serialize, Deserialize)]
+struct Saved {
+    lease: u64,
+    worker: String,
+    spec: JobSpec,
+    inputs: Vec<PathBuf>,
+    output: PathBuf,
+    finish: Option<Finish>,
 }
 
 #[derive(Default)]
@@ -59,6 +78,14 @@ impl Inner {
     fn id(&mut self) -> u64 {
         self.next_id += 1;
         self.next_id
+    }
+
+    /// Restored jobs that went back to the queue or failed: nobody's waiting for them, so
+    /// they're dropped; their video is converted again when the scan gets to it.
+    fn drop_unowned_waiting(&mut self) {
+        self.jobs.retain(|_, e| {
+            e.owned || matches!(e.state, State::Leased { .. } | State::Uploading { .. })
+        });
     }
 
     fn by_lease(&mut self, lease: u64) -> Option<&mut Entry> {
@@ -81,6 +108,7 @@ pub struct Pool {
     cond: Condvar,
     here: usize,
     lease: Duration,
+    jobs_dir: Option<PathBuf>,
     log: Box<dyn Fn(&str) + Send + Sync>,
 }
 
@@ -93,13 +121,107 @@ impl Pool {
     /// `here` conversions on this machine at once, plus connected workers. `log` gets
     /// messages about workers.
     pub fn new(here: usize, log: impl Fn(&str) + Send + Sync + 'static) -> Self {
+        // Lease ids keep growing across restarts, so a worker's old lease can't be
+        // mistaken for a new one.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
         Self {
-            inner: Mutex::default(),
+            inner: Mutex::new(Inner {
+                next_id: now,
+                ..Default::default()
+            }),
             cond: Condvar::new(),
             here,
             lease: LEASE,
+            jobs_dir: None,
             log: Box::new(log),
         }
+    }
+
+    /// Save leased jobs in `dir`, and take back the ones saved before a restart.
+    pub fn with_jobs_dir(mut self, dir: PathBuf) -> Result<Self, String> {
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("can't create {}: {e}", dir.display()))?;
+        let mut restored = Vec::new();
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            let saved = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|t| serde_json::from_str::<Saved>(&t).ok());
+            match saved {
+                Some(s) => restored.push(s),
+                None => {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+        {
+            let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
+            for s in restored {
+                (self.log)(&format!(
+                    "{}: {} is still converting it (from before the restart)",
+                    s.spec.label, s.worker
+                ));
+                inner.next_id = inner.next_id.max(s.lease);
+                inner.seen.insert(s.worker.clone(), Instant::now());
+                let job = Job {
+                    work: std::env::temp_dir().join(format!("makeplay-restored-{}", s.lease)),
+                    spec: s.spec,
+                    inputs: s.inputs,
+                    output: s.output,
+                    finish: s.finish,
+                };
+                inner.next_id += 1;
+                let id = inner.next_id;
+                inner.jobs.insert(
+                    id,
+                    Entry {
+                        job: Arc::new(job),
+                        state: State::Leased {
+                            lease: s.lease,
+                            worker: s.worker,
+                            seen: Instant::now(),
+                        },
+                        here_only: false,
+                        owned: false,
+                    },
+                );
+            }
+        }
+        self.jobs_dir = Some(dir);
+        Ok(self)
+    }
+
+    fn save(&self, lease: u64, worker: &str, job: &Job) {
+        let Some(dir) = &self.jobs_dir else { return };
+        let saved = Saved {
+            lease,
+            worker: worker.to_owned(),
+            spec: job.spec.clone(),
+            inputs: job.inputs.clone(),
+            output: job.output.clone(),
+            finish: job.finish.clone(),
+        };
+        let text = serde_json::to_string_pretty(&saved).expect("serializes");
+        if let Err(e) = std::fs::write(dir.join(format!("{lease}.json")), text) {
+            (self.log)(&format!("can't save job {lease}: {e}"));
+        }
+    }
+
+    fn forget(&self, lease: u64) {
+        if let Some(dir) = &self.jobs_dir {
+            let _ = std::fs::remove_file(dir.join(format!("{lease}.json")));
+        }
+    }
+
+    /// The partial outputs of leased jobs, which a startup cleanup must leave alone.
+    pub fn leased_outputs(&self) -> Vec<PathBuf> {
+        self.lock()
+            .jobs
+            .values()
+            .map(|e| e.job.output.clone())
+            .collect()
     }
 
     /// Change how long a silent worker keeps its job (for tests).
@@ -120,10 +242,30 @@ impl Pool {
         (self.here + inner.seen.len()).max(1)
     }
 
-    /// Forget workers that haven't been heard from in a while, logging it.
+    /// Forget workers that haven't been heard from in a while, logging it, and restored
+    /// jobs whose worker went silent.
     pub fn prune(&self) {
         let mut inner = self.lock();
         self.forget_silent(&mut inner);
+        let expired: Vec<(u64, u64)> = inner
+            .jobs
+            .iter()
+            .filter_map(|(id, e)| match &e.state {
+                State::Leased { lease, seen, .. } if !e.owned && seen.elapsed() >= self.lease => {
+                    Some((*id, *lease))
+                }
+                _ => None,
+            })
+            .collect();
+        for (id, lease) in expired {
+            if let Some(e) = inner.jobs.remove(&id) {
+                (self.log)(&format!(
+                    "{}: its worker stopped answering; it will be converted again",
+                    e.job.spec.label
+                ));
+            }
+            self.forget(lease);
+        }
     }
 
     fn forget_silent(&self, inner: &mut Inner) {
@@ -162,15 +304,41 @@ impl Pool {
     /// `None` for this machine. On success the output file exists.
     pub fn convert(&self, job: Job) -> Result<Option<String>, String> {
         let mut inner = self.lock();
-        let id = inner.id();
-        inner.jobs.insert(
-            id,
-            Entry {
-                job: Arc::new(job),
-                state: State::Waiting,
-                here_only: false,
-            },
-        );
+        // A worker may already be converting it, since before a restart.
+        let key = job.key();
+        let restored = inner
+            .jobs
+            .iter()
+            .find(|(_, e)| !e.owned && e.job.key() == key)
+            .map(|(id, _)| *id);
+        let id = match restored {
+            Some(id) => {
+                let e = inner.jobs.get_mut(&id).expect("found");
+                e.owned = true;
+                // the new job has a working directory, in case it ends up here
+                e.job = Arc::new(job);
+                if let State::Leased { worker, .. } = &e.state {
+                    (self.log)(&format!(
+                        "{}: continuing on {worker} from before the restart",
+                        e.job.spec.label
+                    ));
+                }
+                id
+            }
+            None => {
+                let id = inner.id();
+                inner.jobs.insert(
+                    id,
+                    Entry {
+                        job: Arc::new(job),
+                        state: State::Waiting,
+                        here_only: false,
+                        owned: true,
+                    },
+                );
+                id
+            }
+        };
         self.cond.notify_all();
         loop {
             let idle = inner.idle_workers;
@@ -193,12 +361,17 @@ impl Pool {
                     inner.jobs.remove(&id);
                     return Err("failed on a worker, and this machine doesn't convert".into());
                 }
-                State::Leased { worker, seen, .. } if seen.elapsed() >= self.lease => {
+                State::Leased {
+                    worker,
+                    seen,
+                    lease,
+                } if seen.elapsed() >= self.lease => {
                     (self.log)(&format!(
                         "{}: {worker} stopped answering, job back in the queue",
                         entry.job.spec.label
                     ));
                     entry.state = State::Waiting;
+                    self.forget(lease);
                     self.cond.notify_all();
                     continue;
                 }
@@ -249,6 +422,7 @@ impl Pool {
                     worker: worker.to_owned(),
                     seen: Instant::now(),
                 };
+                self.save(lease, worker, &e.job);
                 (self.log)(&format!("{}: converting on {worker}", e.job.spec.label));
                 break Some(Offer {
                     lease,
@@ -297,8 +471,10 @@ impl Pool {
             if let State::Leased { worker, .. } = &e.state {
                 (self.log)(&format!("{}: {worker} gave the job back", e.job.spec.label));
                 e.state = State::Waiting;
+                self.forget(lease);
             }
         }
+        inner.drop_unowned_waiting();
         self.cond.notify_all();
     }
 
@@ -308,11 +484,19 @@ impl Pool {
         if let Some(e) = inner.by_lease(lease)
             && let State::Leased { worker, .. } = &e.state
         {
+            if !e.owned {
+                (self.log)(&format!(
+                    "{}: failed on {worker} ({error}); it will be converted again",
+                    e.job.spec.label
+                ));
+            }
             e.state = State::WorkerFailed {
                 worker: worker.clone(),
                 error,
             };
+            self.forget(lease);
         }
+        inner.drop_unowned_waiting();
         self.cond.notify_all();
     }
 
@@ -350,8 +534,38 @@ impl Pool {
             };
             (e.job.output.clone(), worker)
         };
-        let result = write(&output);
+        let mut result = write(&output);
         let mut inner = self.lock();
+        self.forget(lease);
+        // Nobody's waiting for a job restored after a restart: finish it here.
+        let unowned = inner
+            .jobs
+            .iter()
+            .find(|(_, e)| {
+                !e.owned && matches!(e.state, State::Uploading { lease: l, .. } if l == lease)
+            })
+            .map(|(id, e)| (*id, Arc::clone(&e.job)));
+        if let Some((id, job)) = unowned {
+            inner.jobs.remove(&id);
+            if result.is_ok() {
+                result = match &job.finish {
+                    Some(f) => f.apply(&output),
+                    None => Err("no way to finish this job".into()),
+                };
+                match &result {
+                    Ok(()) => (self.log)(&format!(
+                        "{}: converted on {worker} (finished after a restart)",
+                        job.spec.label
+                    )),
+                    Err(e) => (self.log)(&format!("{}: {e}", job.spec.label)),
+                }
+            }
+            if result.is_err() {
+                let _ = std::fs::remove_file(&output);
+            }
+            self.cond.notify_all();
+            return result;
+        }
         if let Some(e) = inner.by_lease(lease) {
             e.state = match &result {
                 Ok(()) => State::Done { worker },
@@ -392,6 +606,7 @@ mod tests {
             inputs: vec![],
             work: dir.to_path_buf(),
             output: dir.join(format!("{name}.wav")),
+            finish: None,
         }
     }
 
@@ -539,6 +754,114 @@ mod tests {
                 assert!(result.is_err());
             }
             worker.join().unwrap();
+        }
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// A job with a result to finish, for restart tests.
+    fn finishing_job(d: &std::path::Path) -> Job {
+        let mut j = job(d, "r");
+        j.finish = Some(Finish {
+            output: d.join("final.wav"),
+            state_file: d.join("state/r.json"),
+            state: "{\"done\": true}".into(),
+        });
+        j
+    }
+
+    fn restart(jobs: &std::path::Path, lease: Duration) -> Pool {
+        Pool::new(0, |_| {})
+            .with_lease(lease)
+            .with_jobs_dir(jobs.to_path_buf())
+            .unwrap()
+    }
+
+    #[test]
+    fn leased_jobs_survive_a_restart() {
+        let d = dir("restart");
+        let jobs = d.join("jobs");
+        let before = Arc::new(restart(&jobs, LEASE));
+        let b = Arc::clone(&before);
+        let job = finishing_job(&d);
+        std::thread::spawn(move || b.convert(job));
+        let offer = before.worker_next("pc", Duration::from_secs(5)).unwrap();
+        assert_eq!(std::fs::read_dir(&jobs).unwrap().count(), 1, "saved");
+
+        // after a restart: the worker carries on, its input is served
+        let after = Arc::new(restart(&jobs, LEASE));
+        assert!(after.worker_heartbeat(offer.lease));
+        assert_eq!(
+            after.worker_file(offer.lease, true, 0),
+            None,
+            "no inputs in this job"
+        );
+        // new leases don't collide with the old one
+        let fresh = after.lock().next_id + 1;
+        assert!(fresh > offer.lease);
+
+        // the scan gets to the video: the run waits for the worker's result
+        let a = Arc::clone(&after);
+        let job = finishing_job(&d);
+        let run = std::thread::spawn(move || a.convert(job));
+        while after.lock().jobs.values().any(|e| !e.owned) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        upload(&after, offer.lease).unwrap();
+        assert_eq!(run.join().unwrap(), Ok(Some("pc".into())));
+        // the run itself puts the output in place
+        assert!(d.join("r.wav").exists() && !d.join("final.wav").exists());
+        assert_eq!(std::fs::read_dir(&jobs).unwrap().count(), 0, "forgotten");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn restored_jobs_finish_without_a_run() {
+        let d = dir("finish");
+        let jobs = d.join("jobs");
+        let before = Arc::new(restart(&jobs, LEASE));
+        let b = Arc::clone(&before);
+        let job = finishing_job(&d);
+        std::thread::spawn(move || b.convert(job));
+        let offer = before.worker_next("pc", Duration::from_secs(5)).unwrap();
+
+        // the result arrives before the scan gets to the video
+        let after = restart(&jobs, LEASE);
+        upload(&after, offer.lease).unwrap();
+        assert_eq!(std::fs::read(d.join("final.wav")).unwrap(), b"done");
+        assert!(!d.join("r.wav").exists());
+        assert_eq!(
+            std::fs::read_to_string(d.join("state/r.json")).unwrap(),
+            "{\"done\": true}"
+        );
+        assert!(after.lock().jobs.is_empty());
+        assert_eq!(std::fs::read_dir(&jobs).unwrap().count(), 0);
+        // the lease is used up
+        assert!(!after.worker_heartbeat(offer.lease));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn restored_jobs_of_gone_workers_are_dropped() {
+        let d = dir("drop");
+        let jobs = d.join("jobs");
+        for how in ["silent", "release", "fail"] {
+            let before = Arc::new(restart(&jobs, LEASE));
+            let b = Arc::clone(&before);
+            let job = finishing_job(&d);
+            std::thread::spawn(move || b.convert(job));
+            let offer = before.worker_next("pc", Duration::from_secs(5)).unwrap();
+            let after = restart(&jobs, Duration::from_millis(100));
+            match how {
+                "silent" => {
+                    std::thread::sleep(Duration::from_millis(150));
+                    after.prune();
+                }
+                "release" => after.worker_release(offer.lease),
+                _ => after.worker_failed(offer.lease, "x".into()),
+            }
+            assert!(after.lock().jobs.is_empty(), "{how}");
+            assert!(!after.worker_heartbeat(offer.lease), "{how}");
+            assert_eq!(std::fs::read_dir(&jobs).unwrap().count(), 0, "{how}");
         }
         let _ = std::fs::remove_dir_all(d);
     }

@@ -128,8 +128,9 @@ fn output_dirs(config: &Config) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Remove partial outputs left by an interrupted run.
-pub fn remove_partials(config: &Config) -> usize {
+/// Remove partial outputs left by an interrupted run, except those in `keep` (uploads of
+/// jobs workers carry on with).
+pub fn remove_partials(config: &Config, keep: &[PathBuf]) -> usize {
     let mut removed = 0;
     let mut dirs: Vec<PathBuf> = output_dirs(config);
     while let Some(dir) = dirs.pop() {
@@ -142,6 +143,7 @@ pub fn remove_partials(config: &Config) -> usize {
                     if !t.is_dir()
                         && name.starts_with('.')
                         && name.ends_with(".partial")
+                        && !keep.contains(&path)
                         && std::fs::remove_file(&path).is_ok() =>
                 {
                     removed += 1;
@@ -324,7 +326,7 @@ mod tests {
 
         // leftovers of an interrupted conversion
         std::fs::write(root.join("rp3/shows/.b.mp4.partial"), b"").unwrap();
-        assert_eq!(remove_partials(&config), 1);
+        assert_eq!(remove_partials(&config, &[]), 1);
         assert!(root.join("rp3/shows/a.mp4").exists());
         std::fs::remove_dir_all(&root).unwrap();
     }

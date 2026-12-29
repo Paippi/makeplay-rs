@@ -59,6 +59,18 @@ has its own id, so a worker that comes back late can't deliver into a job that's
 reassigned: it's told the job is gone. The output arrives as one upload into the partial
 file; only a complete upload of the expected size is renamed into place.
 
+**Restarts of the coordinator don't stop workers.** Leased jobs are saved in `jobs_dir`
+(default `worker-jobs` next to the configuration), with the source's identity and what
+to record when done. After a restart the coordinator loads them before anything else, so
+their workers' heartbeats and FFmpeg's reads are answered again. Workers carry on through
+an outage of up to five minutes, and FFmpeg's reconnect waits cover as long. When the
+scan gets to the video and the job is the same (same command, same source), the run
+waits for the worker instead of starting again; if the result arrives first, the
+coordinator puts it in place and records it itself. A restored job whose worker gives it
+back, fails or stays silent is dropped, and its video is converted again when the scan
+gets to it. Lease ids keep growing across restarts, so old and new ones can't be
+confused.
+
 **Failures fall back to the server.** If FFmpeg fails on a worker, the job is converted
 on the coordinator instead, and only a failure there marks the video failed. A worker's
 FFmpeg may lack something the server's has (an encoder, libass), and the server's result
@@ -82,7 +94,8 @@ is what's been tested.
 - While the PC is on, the server and the PC convert side by side; when it's off, nothing
   changes from before.
 - A conversion interrupted by the PC going away starts again from the beginning, on
-  whichever slot frees up first. A long job therefore works best on a PC that stays on.
+  whichever slot frees up first (FFmpeg can't continue a half-written file). A long job
+  therefore works best on a PC that stays on. Restarting the coordinator loses nothing.
 - Reading the source over the network needs a steady connection; FFmpeg reconnects after
   short drops. Wi-Fi works, cable is better.
 - The coordinator's port must be open to the LAN in the server's firewall, and the token is
