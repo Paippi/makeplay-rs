@@ -99,15 +99,14 @@ makeplay worker --server http://<server>:8740 --token-file <copy of the token>
 
 The worker needs FFmpeg (with libx264, and libass for burning in subtitles) and the fonts
 mentioned above, but no configuration, no copy of the library and no network share: it
-reads the video from the coordinator over HTTP and sends the result back. While it's
-connected, the server and the worker convert side by side; when it goes away mid-job
-(shut down, Ctrl-C), the job goes back to the queue and is started again elsewhere.
-Restarting the server doesn't interrupt workers: they carry on, and the server picks
-their jobs up again. A
-job that fails on a worker is retried on the server. A worker that lacks something
-(libass, the fonts above) says so in the server's log and only gets jobs it can do
-properly. `contrib/makeplay-worker.service`
-runs a worker whenever you're logged in. See ADR-0012 for the details.
+reads the video from the coordinator over HTTP and sends the result back. Workers carry
+on when the coordinator restarts; a stopped worker's job goes back to the queue. A job
+that fails on one worker is retried elsewhere, and a worker that lacks something (libass,
+the fonts above) says so in the server's log and only gets jobs it can do properly.
+
+[docs/workers.md](docs/workers.md) walks through a complete setup: the coordinator at
+normal priority, a background worker on the server and one on a desktop PC, with the
+systemd files in `contrib/`, and how to read the logs. ADR-0012 has the design.
 
 ## Layout
 
