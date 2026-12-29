@@ -74,7 +74,10 @@ confused.
 **Failures fall back to the server.** If FFmpeg fails on a worker, the job is converted
 on the coordinator instead, and only a failure there marks the video failed. A worker's
 FFmpeg may lack something the server's has (an encoder, libass), and the server's result
-is what's been tested.
+is what's been tested. A coordinator that doesn't convert itself (`local_jobs = 0`, e.g.
+with a low-priority worker on the same machine) offers the job to its other workers
+instead, never again to one it failed on, and only fails the video when no connected
+worker is left to try.
 
 ## Alternatives considered
 

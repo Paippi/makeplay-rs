@@ -47,8 +47,10 @@ enum State {
 struct Entry {
     job: Arc<Job>,
     state: State,
-    /// A worker failed it: only this machine may try now.
+    /// A worker failed it, and this machine converts: only it may try now.
     here_only: bool,
+    /// Workers it failed on, with their errors. They aren't offered it again.
+    failed: Vec<(String, String)>,
     /// A video's run is waiting for it. Jobs restored after a restart have no owner until
     /// the scan gets to their video.
     owned: bool,
@@ -63,6 +65,7 @@ impl Entry {
             job: Arc::new(job),
             state,
             here_only: false,
+            failed: Vec::new(),
             owned,
         }
     }
@@ -393,6 +396,15 @@ impl Pool {
                 let needs = &inner.jobs[&id].needs;
                 inner.idle.iter().any(|(_, lacks)| can_run(needs, lacks))
             };
+            // connected workers it hasn't failed on yet
+            let others = {
+                let failed = &inner.jobs[&id].failed;
+                inner
+                    .seen
+                    .iter()
+                    .filter(|(w, t)| t.elapsed() < SEEN && !failed.iter().any(|(f, _)| f == *w))
+                    .count()
+            };
             let entry = inner.jobs.get_mut(&id).expect("only removed here");
             match entry.state.clone() {
                 State::Waiting if here_free && (entry.here_only || !worker_can) => {
@@ -413,9 +425,14 @@ impl Pool {
                         None
                     });
                 }
-                State::Waiting if entry.here_only && self.here == 0 => {
+                State::Waiting if !entry.failed.is_empty() && self.here == 0 && others == 0 => {
+                    let failures: Vec<String> = entry
+                        .failed
+                        .iter()
+                        .map(|(w, e)| format!("failed on {w}: {e}"))
+                        .collect();
                     inner.jobs.remove(&id);
-                    return Err("failed on a worker, and this machine doesn't convert".into());
+                    return Err(failures.join("; "));
                 }
                 State::Leased {
                     worker,
@@ -436,12 +453,20 @@ impl Pool {
                     return Ok(Some(worker));
                 }
                 State::WorkerFailed { worker, error } => {
+                    let next = if self.here > 0 {
+                        // this machine's result is what's been tested
+                        entry.here_only = true;
+                        "converting here instead"
+                    } else {
+                        "trying another worker"
+                    };
                     (self.log)(&format!(
-                        "{}: failed on {worker} ({error}), converting here instead",
+                        "{}: failed on {worker} ({error}), {next}",
                         entry.job.spec.label
                     ));
+                    entry.failed.push((worker, error));
                     entry.state = State::Waiting;
-                    entry.here_only = true;
+                    self.cond.notify_all();
                     continue;
                 }
                 _ => {}
@@ -469,10 +494,12 @@ impl Pool {
                 break None;
             }
             let lease = inner.id();
-            let found = inner
-                .jobs
-                .values_mut()
-                .find(|e| e.state == State::Waiting && !e.here_only && can_run(&e.needs, lacks));
+            let found = inner.jobs.values_mut().find(|e| {
+                e.state == State::Waiting
+                    && !e.here_only
+                    && !e.failed.iter().any(|(f, _)| f == worker)
+                    && can_run(&e.needs, lacks)
+            });
             if let Some(e) = found {
                 e.state = State::Leased {
                     lease,
@@ -973,5 +1000,55 @@ mod tests {
         assert_eq!(plain.join().unwrap(), Ok(Some("bare".into())));
         let _ = std::fs::remove_dir_all(d);
         let _ = std::fs::remove_dir_all(dir("lacks2"));
+    }
+
+    #[test]
+    fn without_local_slots_failures_go_to_other_workers() {
+        let d = dir("others");
+        let pool = Arc::new(Pool::new(0, |_| {}));
+        // two workers: "pc" fails, "server" succeeds
+        let p = Arc::clone(&pool);
+        let pc = std::thread::spawn(move || {
+            let offer = p.worker_next("pc", &[], Duration::from_secs(5)).unwrap();
+            p.worker_failed(offer.lease, "no libass".into());
+            // not offered to it again
+            assert!(
+                p.worker_next("pc", &[], Duration::from_millis(300))
+                    .is_none()
+            );
+        });
+        while pool.lock().idle.is_empty() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // "server" is connected, but only asks once pc has failed
+        pool.saw(&mut pool.lock(), "server");
+        let p = Arc::clone(&pool);
+        let server = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            let offer = p
+                .worker_next("server", &[], Duration::from_secs(5))
+                .unwrap();
+            upload(&p, offer.lease).unwrap();
+        });
+        let j = job(&d, "x");
+        assert_eq!(pool.convert(j), Ok(Some("server".into())));
+        pc.join().unwrap();
+        server.join().unwrap();
+
+        // every connected worker fails: the video fails, with each error
+        let p = Arc::clone(&pool);
+        let both = std::thread::spawn(move || {
+            for w in ["pc", "server"] {
+                let offer = p.worker_next(w, &[], Duration::from_secs(5)).unwrap();
+                p.worker_failed(offer.lease, format!("{w} broke"));
+            }
+        });
+        let result = pool.convert(job(&d, "y"));
+        both.join().unwrap();
+        assert_eq!(
+            result,
+            Err("failed on pc: pc broke; failed on server: server broke".into())
+        );
+        let _ = std::fs::remove_dir_all(d);
     }
 }
