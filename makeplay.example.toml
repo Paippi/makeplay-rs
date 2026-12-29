@@ -1,4 +1,5 @@
-# makeplay configuration. Copy to makeplay.toml and adjust.
+# makeplay configuration. Copy to ~/.config/makeplay/makeplay.toml (or makeplay.toml in the
+# folder you run makeplay from) and adjust.
 
 # The video library. Searched recursively; hidden folders and output folders are skipped.
 # ~ is your home folder.
