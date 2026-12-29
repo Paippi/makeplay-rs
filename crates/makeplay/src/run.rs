@@ -13,7 +13,7 @@
 use crate::analyze::{Analysis, VideoAnalysis, analyze};
 use crate::config::{Config, Profile};
 use crate::embed;
-use crate::job::{Job, JobSpec, Step, last_lines};
+use crate::job::{Finish, Job, JobSpec, Step, last_lines};
 use crate::library;
 use crate::pool::Pool;
 use canplay::SubtitleSource;
@@ -283,10 +283,25 @@ fn run<'a>(
                 on_start(a);
                 let started = Instant::now();
                 let label = format!("{}: {}", library_path(config, video), a.profile.name);
-                convert(&analysis, plan, &a.output, label, pool).map(|by| Outcome::Converted {
+                // what to record if the result arrives after a restart (ADR-0012)
+                let done = State {
+                    source: id.clone(),
+                    output: Some(a.output.clone()),
+                    error: None,
+                    plan_key: plan_key.clone(),
+                    subtitles: None,
+                };
+                let finish = Finish {
                     output: a.output.clone(),
-                    elapsed: started.elapsed(),
-                    by,
+                    state_file: state_file.clone(),
+                    state: serde_json::to_string_pretty(&done).expect("state serializes"),
+                };
+                convert(&analysis, plan, &a.output, label, finish, pool).map(|by| {
+                    Outcome::Converted {
+                        output: a.output.clone(),
+                        elapsed: started.elapsed(),
+                        by,
+                    }
                 })
             }
         };
@@ -574,6 +589,7 @@ fn convert(
     plan: &Plan,
     output: &Path,
     label: String,
+    finish: Finish,
     pool: &Pool,
 ) -> Result<Option<String>, String> {
     let dir = output.parent().unwrap_or(Path::new("."));
@@ -620,6 +636,7 @@ fn convert(
         inputs,
         work: work.0.clone(),
         output: partial.clone(),
+        finish: Some(finish),
     })?;
     std::fs::rename(&partial, output)
         .map_err(|e| format!("can't create {}: {e}", output.display()))?;

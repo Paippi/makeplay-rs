@@ -166,10 +166,8 @@ fn main() -> ExitCode {
         }
         Command::Worker { .. } => unreachable!("handled above"),
         Command::Watch { settle, rescan } => {
-            let removed = remove_partials(&config);
-            if removed > 0 {
-                println!("removed {removed} partial files from an interrupted run");
-            }
+            // Workers first: one may be waiting to carry on with a job from before a
+            // restart, and its input must be served again soon.
             let pool = match &config.coordinator {
                 None => Arc::new(Pool::local()),
                 Some(c) => {
@@ -180,7 +178,15 @@ fn main() -> ExitCode {
                             return ExitCode::FAILURE;
                         }
                     };
-                    let pool = Arc::new(Pool::new(c.local_jobs, |m| println!("{m}")));
+                    let pool = match Pool::new(c.local_jobs, |m| println!("{m}"))
+                        .with_jobs_dir(c.jobs_dir.clone())
+                    {
+                        Ok(p) => Arc::new(p),
+                        Err(e) => {
+                            eprintln!("error: {e}");
+                            return ExitCode::FAILURE;
+                        }
+                    };
                     if let Err(e) = coordinator::start(&c.listen, token, Arc::clone(&pool)) {
                         eprintln!("error: {e}");
                         return ExitCode::FAILURE;
@@ -189,6 +195,10 @@ fn main() -> ExitCode {
                     pool
                 }
             };
+            let removed = remove_partials(&config, &pool.leased_outputs());
+            if removed > 0 {
+                println!("removed {removed} partial files from an interrupted run");
+            }
             println!("watching {}", config.library.display());
             let opts = WatchOptions {
                 settle: Duration::from_secs(settle),
