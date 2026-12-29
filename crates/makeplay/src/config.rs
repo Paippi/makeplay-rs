@@ -57,6 +57,20 @@ struct RawConfig {
     library: PathBuf,
     #[serde(default)]
     profiles: BTreeMap<String, RawProfile>,
+    coordinator: Option<RawCoordinator>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCoordinator {
+    listen: String,
+    token_file: PathBuf,
+    #[serde(default = "one")]
+    local_jobs: usize,
+}
+
+fn one() -> usize {
+    1
 }
 
 #[derive(Debug, Deserialize)]
@@ -159,6 +173,19 @@ impl Default for EncodeConfig {
 pub struct Config {
     pub library: PathBuf,
     pub profiles: Vec<Profile>,
+    /// Hand conversions to workers too (watch mode only).
+    pub coordinator: Option<Coordinator>,
+}
+
+/// `[coordinator]`: let other machines convert (ADR-0012).
+#[derive(Debug, Clone)]
+pub struct Coordinator {
+    /// Address to listen on, e.g. `0.0.0.0:8740`. Keep it to the home network.
+    pub listen: String,
+    /// Absolute path of the file holding the shared token.
+    pub token_file: PathBuf,
+    /// Conversions this machine runs itself at the same time (0: workers only).
+    pub local_jobs: usize,
 }
 
 /// One output target: a device, where its files go, and how to choose and encode.
@@ -311,7 +338,19 @@ impl Config {
                 });
             }
         }
-        Ok(Config { library, profiles })
+        let coordinator = match raw.coordinator {
+            None => None,
+            Some(c) => Some(Coordinator {
+                listen: c.listen,
+                token_file: base.join(expand_home(&c.token_file)?),
+                local_jobs: c.local_jobs,
+            }),
+        };
+        Ok(Config {
+            library,
+            profiles,
+            coordinator,
+        })
     }
 }
 
@@ -429,5 +468,24 @@ mod tests {
                 .to_string()
                 .contains("same output_dir")
         );
+    }
+
+    #[test]
+    fn coordinator_section() {
+        let base = Path::new("/srv/cfg");
+        let profile = "[profiles.p]\ndevice = \"raspberry-pi-3+kodi\"\noutput_dir = \"rp3\"\n";
+        let c = Config::parse(&format!("library = \"/v\"\n{profile}"), base).unwrap();
+        assert!(c.coordinator.is_none());
+        let c = Config::parse(
+            &format!(
+                "library = \"/v\"\n{profile}[coordinator]\nlisten = \"0.0.0.0:8740\"\ntoken_file = \"token\"\n"
+            ),
+            base,
+        )
+        .unwrap();
+        let co = c.coordinator.unwrap();
+        assert_eq!(co.listen, "0.0.0.0:8740");
+        assert_eq!(co.token_file, Path::new("/srv/cfg/token"));
+        assert_eq!(co.local_jobs, 1);
     }
 }

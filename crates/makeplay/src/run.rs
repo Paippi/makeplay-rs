@@ -13,7 +13,9 @@
 use crate::analyze::{Analysis, VideoAnalysis, analyze};
 use crate::config::{Config, Profile};
 use crate::embed;
+use crate::job::{Job, JobSpec, files_in, last_lines};
 use crate::library;
+use crate::pool::Pool;
 use canplay::SubtitleSource;
 use canplay::check::SubtitleAction;
 use canplay::find_sidecars;
@@ -42,6 +44,8 @@ pub enum Outcome {
     Converted {
         output: PathBuf,
         elapsed: Duration,
+        /// The worker that converted it, or `None` for this machine.
+        by: Option<String>,
     },
     /// The sidecar was put into the original video (and deleted), and the output linked.
     Embedded {
@@ -135,10 +139,12 @@ fn save_state(path: &Path, state: &State) -> std::io::Result<()> {
     )
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-pub struct RunOptions {
+#[derive(Clone, Copy, Default)]
+pub struct RunOptions<'p> {
     /// Retry videos that failed before even if they haven't changed.
     pub retry_failed: bool,
+    /// Where conversions run: this machine and connected workers. Default: here only.
+    pub pool: Option<&'p Pool>,
 }
 
 /// Bring every profile's output for `video` up to date. `on_start` is called before each
@@ -159,6 +165,14 @@ fn run<'a>(
     on_start: &mut dyn FnMut(&Analysis<'a>),
     allow_embed: bool,
 ) -> Result<Vec<(&'a str, Outcome)>, String> {
+    let local;
+    let pool = match opts.pool {
+        Some(p) => p,
+        None => {
+            local = Pool::local();
+            &local
+        }
+    };
     let id = SourceId::of(video).map_err(|e| format!("can't read {}: {e}", video.display()))?;
 
     // Skip the probe entirely when every profile is up to date.
@@ -268,9 +282,11 @@ fn run<'a>(
             Ok(Decision::Convert(plan)) => {
                 on_start(a);
                 let started = Instant::now();
-                convert(&analysis, plan, &a.output).map(|()| Outcome::Converted {
+                let label = format!("{}: {}", library_path(config, video), a.profile.name);
+                convert(&analysis, plan, &a.output, label, pool).map(|by| Outcome::Converted {
                     output: a.output.clone(),
                     elapsed: started.elapsed(),
+                    by,
                 })
             }
         };
@@ -542,29 +558,79 @@ fn link(source: &Path, output: &Path) -> Result<(), String> {
     std::fs::rename(&tmp, output).map_err(|e| format!("can't create {}: {e}", output.display()))
 }
 
-/// Run FFmpeg for `plan`, writing to a hidden partial file renamed into place on success.
-fn convert(v: &VideoAnalysis, plan: &Plan, output: &Path) -> Result<(), String> {
+/// `video`'s path in the library, for messages.
+fn library_path(config: &Config, video: &Path) -> String {
+    video
+        .strip_prefix(&config.library)
+        .unwrap_or(video)
+        .display()
+        .to_string()
+}
+
+/// Convert for `plan` on a free slot of `pool` (here or on a worker), writing to a hidden
+/// partial file renamed into place on success. Returns the worker that did it.
+fn convert(
+    v: &VideoAnalysis,
+    plan: &Plan,
+    output: &Path,
+    label: String,
+    pool: &Pool,
+) -> Result<Option<String>, String> {
     let dir = output.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir).map_err(|e| format!("can't create {}: {e}", dir.display()))?;
     let work = TempDir::new().map_err(|e| format!("can't create a temporary directory: {e}"))?;
     let prepared = prepare(v, plan, &work.0)?;
 
+    // The job refers to its inputs by placeholder and to prepared files relative to the
+    // working directory, so it runs the same here and on a worker (ADR-0012).
+    let mut inputs = vec![v.video.clone()];
+    let relative = |p: Option<PathBuf>| p.map(|p| p.strip_prefix(&work.0).unwrap_or(&p).into());
+    let placeholders = Prepared {
+        burn_file: relative(prepared.burn_file),
+        fonts_dir: relative(prepared.fonts_dir),
+        sidecar: prepared.sidecar.map(|s| {
+            inputs.push(s);
+            PathBuf::from("@input1")
+        }),
+    };
+    let args = ffmpeg_args(
+        plan,
+        Path::new("@input0"),
+        &placeholders,
+        Path::new("@output"),
+    )
+    .map_err(|e| e.to_string())?
+    .into_iter()
+    .map(|a| {
+        a.into_string()
+            .map_err(|a| format!("argument {a:?} isn't valid UTF-8"))
+    })
+    .collect::<Result<Vec<_>, _>>()?;
+    let spec = JobSpec {
+        args,
+        inputs: inputs
+            .iter()
+            .map(|p| {
+                p.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect(),
+        files: files_in(&work.0),
+        output_ext: plan.container.extension().to_owned(),
+        label,
+    };
     let partial = partial_path(output);
-    let args = ffmpeg_args(plan, &v.video, &prepared, &partial).map_err(|e| e.to_string())?;
-    let result = Command::new("ffmpeg")
-        .args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .output();
-    match result {
-        Ok(out) if out.status.success() => std::fs::rename(&partial, output)
-            .map_err(|e| format!("can't create {}: {e}", output.display())),
-        Ok(out) => {
-            let _ = std::fs::remove_file(&partial);
-            Err(format!("ffmpeg failed: {}", last_lines(&out.stderr)))
-        }
-        Err(e) => Err(format!("can't run ffmpeg: {e}")),
-    }
+    let by = pool.convert(Job {
+        spec,
+        inputs,
+        work: work.0.clone(),
+        output: partial.clone(),
+    })?;
+    std::fs::rename(&partial, output)
+        .map_err(|e| format!("can't create {}: {e}", output.display()))?;
+    Ok(by)
 }
 
 /// Extract or convert subtitles to burn, and the source's fonts, into `work`.
@@ -640,12 +706,6 @@ fn relative_path(from: &Path, target: &Path) -> PathBuf {
     }
     target[common..].iter().for_each(|c| rel.push(c));
     rel
-}
-
-fn last_lines(stderr: &[u8]) -> String {
-    let text = String::from_utf8_lossy(stderr);
-    let lines: Vec<_> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-    lines[lines.len().saturating_sub(3)..].join(" / ")
 }
 
 /// A temporary directory removed on drop. Its path is simple enough for FFmpeg filter graphs.

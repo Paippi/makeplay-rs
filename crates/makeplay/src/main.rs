@@ -1,13 +1,19 @@
 use clap::{Parser, Subcommand};
 use makeplay::analyze::analyze;
 use makeplay::config::Config;
+use makeplay::coordinator::{self, read_token};
+use makeplay::pool::Pool;
+use makeplay::report::duration;
 use makeplay::run::{Adopted, Outcome, RunOptions, adopt_video, run_video};
 use makeplay::watch::{WatchOptions, remove_partials, watch};
+use makeplay::worker::WorkerOptions;
 use makeplay::{library, report};
 use makeplay_plan::Decision;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Keep a video library playable on your devices: link what plays, convert what doesn't.
@@ -58,10 +64,31 @@ enum Command {
         #[arg(long, default_value_t = 60)]
         rescan: u64,
     },
+    /// Convert for a coordinator (`makeplay watch` with a `[coordinator]` section) on
+    /// another machine, until stopped. Needs no configuration file or library access.
+    Worker {
+        /// The coordinator's address, e.g. http://192.168.0.2:8740.
+        #[arg(long, env = "MAKEPLAY_SERVER")]
+        server: String,
+        /// File holding the shared token (the coordinator's `token_file`).
+        #[arg(long, env = "MAKEPLAY_TOKEN_FILE")]
+        token_file: PathBuf,
+        /// This worker's name in the coordinator's log (default: the host name).
+        #[arg(long)]
+        name: Option<String>,
+    },
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if let Command::Worker {
+        server,
+        token_file,
+        name,
+    } = cli.command
+    {
+        return worker(server, &token_file, name);
+    }
     let config = match Config::load(&cli.config) {
         Ok(c) => c,
         Err(e) => {
@@ -79,7 +106,11 @@ fn main() -> ExitCode {
             let Ok(files) = videos(&config, files) else {
                 return ExitCode::FAILURE;
             };
-            let (done, failed) = process(&config, RunOptions { retry_failed }, &files);
+            let opts = RunOptions {
+                retry_failed,
+                pool: None,
+            };
+            let (done, failed) = process(&config, opts, &files);
             println!(
                 "\n{} videos: {done} linked or converted, {failed} failed",
                 files.len()
@@ -91,18 +122,42 @@ fn main() -> ExitCode {
             }
         }
         Command::Adopt { relink, files } => adopt(&config, relink, files),
+        Command::Worker { .. } => unreachable!("handled above"),
         Command::Watch { settle, rescan } => {
             let removed = remove_partials(&config);
             if removed > 0 {
                 println!("removed {removed} partial files from an interrupted run");
             }
+            let pool = match &config.coordinator {
+                None => Arc::new(Pool::local()),
+                Some(c) => {
+                    let token = match read_token(&c.token_file) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            eprintln!("error: {e}");
+                            return ExitCode::FAILURE;
+                        }
+                    };
+                    let pool = Arc::new(Pool::new(c.local_jobs, |m| println!("{m}")));
+                    if let Err(e) = coordinator::start(&c.listen, token, Arc::clone(&pool)) {
+                        eprintln!("error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                    println!("taking workers on {}", c.listen);
+                    pool
+                }
+            };
             println!("watching {}", config.library.display());
             let opts = WatchOptions {
                 settle: Duration::from_secs(settle),
                 rescan: Duration::from_secs(rescan * 60),
             };
+            let run_opts = RunOptions {
+                retry_failed: false,
+                pool: Some(&pool),
+            };
             let result = watch(&config, opts, |files| {
-                process(&config, RunOptions::default(), files);
+                process(&config, run_opts, files);
             });
             match result {
                 Ok(()) => ExitCode::SUCCESS,
@@ -130,8 +185,49 @@ fn videos(config: &Config, files: Vec<PathBuf>) -> Result<Vec<PathBuf>, ()> {
 }
 
 /// Bring `files` up to date, printing what happens (nothing for videos already up to
-/// date). Returns how many profile outputs were made and how many failed.
+/// date). Videos are processed side by side when the pool has more than one conversion
+/// slot (connected workers). Returns how many profile outputs were made and how many
+/// failed.
 fn process(config: &Config, opts: RunOptions, files: &[PathBuf]) -> (usize, usize) {
+    let local;
+    let pool = match opts.pool {
+        Some(p) => p,
+        None => {
+            local = Pool::local();
+            &local
+        }
+    };
+    let opts = RunOptions {
+        pool: Some(pool),
+        ..opts
+    };
+    let counts = Mutex::new((0, 0));
+    let running = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for (i, file) in files.iter().enumerate() {
+            while running.load(Ordering::SeqCst) >= pool.capacity() {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            running.fetch_add(1, Ordering::SeqCst);
+            let (counts, running) = (&counts, &running);
+            let prefix = if files.len() > 1 {
+                format!("[{}/{}] ", i + 1, files.len())
+            } else {
+                String::new()
+            };
+            scope.spawn(move || {
+                let (d, f) = process_one(config, opts, file, &prefix);
+                let mut c = counts.lock().unwrap_or_else(|e| e.into_inner());
+                c.0 += d;
+                c.1 += f;
+                running.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+    });
+    counts.into_inner().unwrap_or_else(|e| e.into_inner())
+}
+
+fn process_one(config: &Config, opts: RunOptions, file: &Path, prefix: &str) -> (usize, usize) {
     let rel = |p: &Path| {
         p.strip_prefix(&config.library)
             .unwrap_or(p)
@@ -139,74 +235,88 @@ fn process(config: &Config, opts: RunOptions, files: &[PathBuf]) -> (usize, usiz
             .to_string()
     };
     let (mut done, mut failed) = (0, 0);
-    for (i, file) in files.iter().enumerate() {
-        let prefix = if files.len() > 1 {
-            format!("[{}/{}] ", i + 1, files.len())
-        } else {
-            String::new()
-        };
-        let results = run_video(config, file, opts, |a| {
-            println!(
-                "{prefix}{}: {} {} ...",
-                rel(file),
-                a.profile.name,
-                a.report.verdict
-            );
-            let _ = std::io::stdout().flush();
-        });
-        let outcomes = match results {
-            Ok(o) => o,
-            Err(e) => {
-                println!("{prefix}{}: {e}", rel(file));
+    let results = run_video(config, file, opts, |a| {
+        println!(
+            "{prefix}{}: {} {} ...",
+            rel(file),
+            a.profile.name,
+            a.report.verdict
+        );
+        let _ = std::io::stdout().flush();
+    });
+    let outcomes = match results {
+        Ok(o) => o,
+        Err(e) => {
+            println!("{prefix}{}: {e}", rel(file));
+            return (0, 1);
+        }
+    };
+    for (profile, outcome) in outcomes {
+        let line = match &outcome {
+            Outcome::UpToDate => continue,
+            Outcome::FailedBefore(_) => {
                 failed += 1;
                 continue;
             }
-        };
-        for (profile, outcome) in outcomes {
-            let line = match &outcome {
-                Outcome::UpToDate => continue,
-                Outcome::FailedBefore(_) => {
-                    failed += 1;
-                    continue;
-                }
-                Outcome::Linked(o) => format!("linked -> {}", rel(o)),
-                Outcome::LinkedWithSubtitles { output, subtitles } => {
-                    format!("linked -> {}, with {}", rel(output), rel(subtitles))
-                }
-                Outcome::Converted { output, elapsed } => {
-                    format!("converted in {} -> {}", duration(*elapsed), rel(output))
-                }
-                Outcome::Embedded { output, sidecar } => {
-                    format!(
-                        "{sidecar} embedded into the original, linked -> {}",
-                        rel(output)
-                    )
-                }
-                Outcome::SubtitlesUpdated { output, elapsed } => {
-                    format!(
-                        "subtitles updated in {} -> {}",
-                        duration(*elapsed),
-                        rel(output)
-                    )
-                }
-                Outcome::Failed(e) => format!("FAILED: {e}"),
-            };
-            match outcome {
-                Outcome::Failed(_) => failed += 1,
-                _ => done += 1,
+            Outcome::Linked(o) => format!("linked -> {}", rel(o)),
+            Outcome::LinkedWithSubtitles { output, subtitles } => {
+                format!("linked -> {}, with {}", rel(output), rel(subtitles))
             }
-            println!("{prefix}{}: {profile} {line}", rel(file));
+            Outcome::Converted {
+                output,
+                elapsed,
+                by,
+            } => {
+                let on = by.as_ref().map(|w| format!(" on {w}")).unwrap_or_default();
+                format!("converted{on} in {} -> {}", duration(*elapsed), rel(output))
+            }
+            Outcome::Embedded { output, sidecar } => {
+                format!(
+                    "{sidecar} embedded into the original, linked -> {}",
+                    rel(output)
+                )
+            }
+            Outcome::SubtitlesUpdated { output, elapsed } => {
+                format!(
+                    "subtitles updated in {} -> {}",
+                    duration(*elapsed),
+                    rel(output)
+                )
+            }
+            Outcome::Failed(e) => format!("FAILED: {e}"),
+        };
+        match outcome {
+            Outcome::Failed(_) => failed += 1,
+            _ => done += 1,
         }
+        println!("{prefix}{}: {profile} {line}", rel(file));
     }
     (done, failed)
 }
 
-fn duration(d: Duration) -> String {
-    let s = d.as_secs();
-    match s {
-        0..60 => format!("{s}s"),
-        60..3600 => format!("{}m {}s", s / 60, s % 60),
-        _ => format!("{}h {}m", s / 3600, s / 60 % 60),
+fn worker(server: String, token_file: &Path, name: Option<String>) -> ExitCode {
+    let token = match read_token(token_file) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let name = name
+        .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
+        .map(|n| n.trim().to_owned())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "worker".into());
+    match makeplay::worker::run(WorkerOptions {
+        server,
+        token,
+        name,
+    }) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
     }
 }
 

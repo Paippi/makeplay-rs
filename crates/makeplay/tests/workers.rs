@@ -1,0 +1,308 @@
+//! End-to-end: `makeplay watch` as a coordinator that doesn't convert itself, and a
+//! `makeplay worker` doing every conversion over HTTP. Skipped without ffmpeg.
+
+use canplay::Probe;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+fn ffmpeg(args: &[&str]) {
+    let ok = Command::new("ffmpeg")
+        .args(["-v", "error", "-y"])
+        .args(args)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "ffmpeg {args:?}");
+}
+
+fn has_ffmpeg() -> bool {
+    Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// A free local port.
+fn port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// Run makeplay, collecting its output lines.
+struct Running {
+    child: Child,
+    lines: Arc<Mutex<Vec<String>>>,
+}
+
+impl Running {
+    fn start(args: &[&str], dir: &Path) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_makeplay"))
+            .args(args)
+            .current_dir(dir)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        for stream in [
+            Box::new(child.stdout.take().unwrap()) as Box<dyn std::io::Read + Send>,
+            Box::new(child.stderr.take().unwrap()),
+        ] {
+            let lines = Arc::clone(&lines);
+            std::thread::spawn(move || {
+                for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                    lines.lock().unwrap().push(line);
+                }
+            });
+        }
+        Self { child, lines }
+    }
+
+    fn output(&self) -> String {
+        self.lines.lock().unwrap().join("\n")
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn streams(p: &Path) -> Vec<(String, Option<u32>)> {
+    Probe::run(p)
+        .unwrap()
+        .streams
+        .iter()
+        .map(|s| (s.codec_name.clone().unwrap_or_default(), s.width))
+        .collect()
+}
+
+#[test]
+fn a_worker_converts_for_the_coordinator() {
+    if !has_ffmpeg() {
+        eprintln!("ffmpeg not found, skipping");
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("makeplay-workers-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let lib = root.join("lib");
+    std::fs::create_dir_all(lib.join("shows")).unwrap();
+    let p = |name: &str| lib.join(name).display().to_string();
+    let big = [
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=s=1280x720:r=25:d=1",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=d=1",
+    ];
+
+    // too big: downscale
+    let out = p("shows/big file.mkv");
+    let mut args = big.to_vec();
+    args.extend([
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", &out,
+    ]);
+    ffmpeg(&args);
+
+    // too big, with a sidecar: burned in for "small", soft for "soft"
+    let out = p("subs.mkv");
+    let mut args = big.to_vec();
+    args.extend([
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", &out,
+    ]);
+    ffmpeg(&args);
+    std::fs::write(
+        lib.join("subs.en.srt"),
+        "1\n00:00:00,000 --> 00:00:01,000\nHello\n",
+    )
+    .unwrap();
+
+    // styled subtitles with an attached font: burned in, with the font
+    let ass = root.join("s.ass");
+    std::fs::write(
+        &ass,
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 320\nPlayResY: 240\n\n\
+         [V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+         Style: Default,Test Font,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,1,0,2,10,10,10,1\n\n\
+         [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+         Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\\pos(160,40)}Sign\n",
+    )
+    .unwrap();
+    let font = root.join("font.ttf");
+    std::fs::write(&font, b"not really a font").unwrap();
+    let (ass, font, out) = (
+        ass.display().to_string(),
+        font.display().to_string(),
+        p("styled.mkv"),
+    );
+    let mut args = big.to_vec();
+    args.extend([
+        "-i",
+        &ass,
+        "-attach",
+        &font,
+        "-metadata:s:t",
+        "mimetype=font/ttf",
+        "-map",
+        "0",
+        "-map",
+        "1",
+        "-map",
+        "2",
+        "-c:v",
+        "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-c:s",
+        "ass",
+        "-metadata:s:s:0",
+        "language=eng",
+        &out,
+    ]);
+    ffmpeg(&args);
+
+    std::fs::write(root.join("token"), "0123456789abcdef0123\n").unwrap();
+    let port = port();
+    let device = r#"{ containers = ["mp4", "mkv"], video = [{ codec = "h264", max_level = "3.0", max_bit_depth = 8, modes = [{ max_width = 640, max_height = 480, max_fps = 30 }] }], audio = [{ codec = "aac", max_channels = 2 }] }"#;
+    let soft = device.replace(
+        r#"max_channels = 2 }] }"#,
+        r#"max_channels = 2 }], subtitles = { soft = ["subrip"] } }"#,
+    );
+    std::fs::write(
+        root.join("makeplay.toml"),
+        format!(
+            r#"library = "lib"
+
+[coordinator]
+listen = "127.0.0.1:{port}"
+token_file = "token"
+local_jobs = 0
+
+[profiles.small]
+output_dir = "small"
+device = {device}
+subtitles = {{ languages = ["en"], burn_styled = true }}
+encode = {{ crf = 35, preset = "ultrafast" }}
+
+[profiles.soft]
+output_dir = "soft"
+device = {soft}
+subtitles = {{ languages = ["en"] }}
+encode = {{ crf = 35, preset = "ultrafast", container = "mkv" }}
+"#
+        ),
+    )
+    .unwrap();
+
+    let coordinator = Running::start(&["-c", "makeplay.toml", "watch"], &root);
+    let server = format!("http://127.0.0.1:{port}");
+    let worker = Running::start(
+        &[
+            "worker",
+            "--server",
+            &server,
+            "--token-file",
+            "token",
+            "--name",
+            "pc",
+        ],
+        &root,
+    );
+
+    let expected: Vec<PathBuf> = [
+        "small/shows/big file.mp4",
+        "soft/shows/big file.mkv",
+        "small/subs.mp4",
+        "soft/subs.mkv",
+        "small/styled.mp4",
+        "soft/styled.mkv",
+    ]
+    .iter()
+    .map(|f| lib.join(f))
+    .collect();
+    let started = Instant::now();
+    let mut coordinator = coordinator;
+    while !expected.iter().all(|f| f.exists()) {
+        assert!(
+            started.elapsed() < Duration::from_secs(120)
+                && coordinator.child.try_wait().unwrap().is_none(),
+            "timed out\ncoordinator:\n{}\nworker:\n{}",
+            coordinator.output(),
+            worker.output()
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    let log = coordinator.output();
+    eprintln!("coordinator:\n{log}\nworker:\n{}", worker.output());
+    assert_eq!(
+        log.matches("converted on pc").count(),
+        6,
+        "coordinator:\n{log}\nworker:\n{}",
+        worker.output()
+    );
+    for f in &expected {
+        let s = streams(f);
+        assert!(
+            s.iter()
+                .any(|(c, w)| c == "h264" && w.is_some_and(|w| w <= 640)),
+            "{}: {s:?}",
+            f.display()
+        );
+    }
+    // burned in for the small device, soft for the other
+    let codecs =
+        |f: &str| -> Vec<String> { streams(&lib.join(f)).into_iter().map(|(c, _)| c).collect() };
+    assert!(!codecs("small/subs.mp4").iter().any(|c| c == "mov_text"));
+    assert!(codecs("soft/subs.mkv").iter().any(|c| c == "subrip"));
+    assert!(!codecs("small/styled.mp4").iter().any(|c| c == "ass"));
+    // no partial files or worker leftovers
+    let partials = walk(&lib)
+        .into_iter()
+        .filter(|f| f.to_string_lossy().ends_with(".partial"))
+        .count();
+    assert_eq!(partials, 0);
+
+    // a wrong token is refused
+    std::fs::write(root.join("bad"), "fedcba9876543210fedc\n").unwrap();
+    let mut bad = Running::start(
+        &["worker", "--server", &server, "--token-file", "bad"],
+        &root,
+    );
+    let status = bad.child.wait().unwrap();
+    assert!(!status.success());
+    assert!(
+        bad.output().contains("rejected the token"),
+        "{}",
+        bad.output()
+    );
+
+    drop((worker, coordinator));
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+fn walk(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).unwrap().flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            out.extend(walk(&p));
+        } else {
+            out.push(p);
+        }
+    }
+    out
+}

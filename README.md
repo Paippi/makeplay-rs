@@ -6,9 +6,9 @@ plays it as it is. Videos that play are linked into the device's folder; the res
 converted with FFmpeg, re-encoding only what needs it, with the right audio track and
 subtitles.
 
-**Status:** early, but usable on one machine: `makeplay plan` shows what would be done,
-`makeplay run` does it, and `makeplay watch` keeps doing it as videos arrive. Sharing the
-work with other machines (a coordinator and workers) is planned.
+**Status:** early, but usable: `makeplay plan` shows what would be done, `makeplay run`
+does it, and `makeplay watch` keeps doing it as videos arrive, with other machines
+helping out with conversions while they're on (`makeplay worker`).
 
 ## Try it
 
@@ -62,6 +62,32 @@ is used and styled text can run off the screen. On Debian or Ubuntu:
 ```sh
 sudo apt install fonts-liberation   # metric-compatible stand-ins for Arial, Times New Roman, Courier New
 ```
+
+## Let other machines help
+
+A slow server can hand conversions to faster machines while they're on. Add a
+`[coordinator]` section to the configuration of `makeplay watch`:
+
+```toml
+[coordinator]
+listen = "0.0.0.0:8740"      # keep this port to your home network
+token_file = "worker-token"  # a shared secret, e.g. from: openssl rand -hex 24
+local_jobs = 1               # conversions the server still runs itself (0: workers only)
+```
+
+and on each helping machine run
+
+```sh
+makeplay worker --server http://<server>:8740 --token-file <copy of the token>
+```
+
+The worker needs FFmpeg (with libx264, and libass for burning in subtitles) and the fonts
+mentioned above, but no configuration, no copy of the library and no network share: it
+reads the video from the coordinator over HTTP and sends the result back. While it's
+connected, the server and the worker convert side by side; when it goes away mid-job
+(shut down, Ctrl-C), the job goes back to the queue and is started again elsewhere. A
+job that fails on a worker is retried on the server. `contrib/makeplay-worker.service`
+runs a worker whenever you're logged in. See ADR-0012 for the details.
 
 ## Layout
 

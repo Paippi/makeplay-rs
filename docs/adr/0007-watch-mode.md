@@ -1,6 +1,7 @@
 # 0007. Watch mode: settled events plus periodic rescans
 
-- **Status:** Accepted
+- **Status:** Accepted, amended by ADR-0012 (videos are processed side by side when workers
+  are connected)
 - **Date:** 2026-12-06
 
 ## Context

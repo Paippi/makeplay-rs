@@ -185,7 +185,10 @@ fn failures_are_remembered() {
     ));
     // ...unless asked
     assert!(matches!(
-        run(RunOptions { retry_failed: true }),
+        run(RunOptions {
+            retry_failed: true,
+            ..Default::default()
+        }),
         Outcome::Failed(_)
     ));
 

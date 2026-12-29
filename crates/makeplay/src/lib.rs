@@ -7,8 +7,12 @@
 
 pub mod analyze;
 pub mod config;
+pub mod coordinator;
 pub mod embed;
+pub mod job;
 pub mod library;
+pub mod pool;
 pub mod report;
 pub mod run;
 pub mod watch;
+pub mod worker;
