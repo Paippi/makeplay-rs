@@ -63,6 +63,10 @@ is used and styled text can run off the screen. On Debian or Ubuntu:
 sudo apt install fonts-liberation   # metric-compatible stand-ins for Arial, Times New Roman, Courier New
 ```
 
+makeplay checks this when it starts (`problem on this machine: Arial falls back to …`),
+and after each conversion that burns in subtitles it logs fonts that were replaced, e.g.
+`"New Press" was drawn with DejaVu Sans`.
+
 ## Videos that are gone
 
 When a video is deleted, or replaced with a better version under a new name (as Sonarr
@@ -96,7 +100,9 @@ connected, the server and the worker convert side by side; when it goes away mid
 (shut down, Ctrl-C), the job goes back to the queue and is started again elsewhere.
 Restarting the server doesn't interrupt workers: they carry on, and the server picks
 their jobs up again. A
-job that fails on a worker is retried on the server. `contrib/makeplay-worker.service`
+job that fails on a worker is retried on the server. A worker that lacks something
+(libass, the fonts above) says so in the server's log and only gets jobs it can do
+properly. `contrib/makeplay-worker.service`
 runs a worker whenever you're logged in. See ADR-0012 for the details.
 
 ## Layout

@@ -13,7 +13,7 @@
 use crate::analyze::{Analysis, VideoAnalysis, analyze};
 use crate::config::{Config, Profile};
 use crate::embed;
-use crate::job::{Finish, Job, JobSpec, Step, last_lines};
+use crate::job::{Finish, Job, JobSpec, Step, last_lines, log_font_choices};
 use crate::library;
 use crate::pool::Pool;
 use canplay::SubtitleSource;
@@ -614,6 +614,8 @@ fn convert(
             .map_err(|a| format!("argument {a:?} isn't valid UTF-8"))
     })
     .collect::<Result<Vec<_>, _>>()?;
+    let mut args = args;
+    log_font_choices(&mut args);
     let spec = JobSpec {
         args,
         inputs: inputs

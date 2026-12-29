@@ -195,6 +195,9 @@ fn main() -> ExitCode {
                     pool
                 }
             };
+            for p in makeplay::fonts::check() {
+                println!("problem on this machine: {}", p.message);
+            }
             let removed = remove_partials(&config, &pool.leased_outputs());
             if removed > 0 {
                 println!("removed {removed} partial files from an interrupted run");

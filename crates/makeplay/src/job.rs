@@ -108,8 +108,9 @@ impl Job {
         serde_json::to_string(&(&self.spec, &self.inputs, &self.finish)).expect("serializes")
     }
 
-    /// Run the job on this machine.
-    pub fn run_here(&self) -> Result<(), String> {
+    /// Run the job on this machine. Returns warnings about the result (fonts that were
+    /// replaced).
+    pub fn run_here(&self) -> Result<Vec<String>, String> {
         // FFmpeg runs in the working directory, so relative paths (a library given
         // relative to the config file) must be made absolute.
         let absolute = |p: &Path| {
@@ -145,7 +146,10 @@ impl Job {
             .output()
             .map_err(|e| format!("can't run ffmpeg: {e}"))?;
         if out.status.success() {
-            Ok(())
+            Ok(crate::fonts::substitutions(
+                &String::from_utf8_lossy(&out.stderr),
+                &self.work.join("fonts"),
+            ))
         } else {
             let _ = std::fs::remove_file(&self.output);
             Err(format!("ffmpeg failed: {}", last_lines(&out.stderr)))
@@ -261,10 +265,38 @@ pub fn files_in(dir: &Path) -> Vec<String> {
 }
 
 /// The last few non-empty lines of FFmpeg's error output, joined.
+/// With `-loglevel level+...`, only warnings and errors count, without their level tag.
 pub fn last_lines(stderr: &[u8]) -> String {
     let text = String::from_utf8_lossy(stderr);
-    let lines: Vec<_> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    let tagged = text.contains("[info] ") || text.contains("[verbose] ");
+    let lines: Vec<String> = text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| {
+            if !tagged {
+                return Some(l.to_owned());
+            }
+            ["[warning] ", "[error] ", "[fatal] ", "[panic] "]
+                .iter()
+                .find(|tag| l.contains(**tag))
+                .map(|tag| l.replacen(tag, "", 1))
+        })
+        .collect();
     lines[lines.len().saturating_sub(3)..].join(" / ")
+}
+
+/// For jobs that burn in subtitles: log at info level with level tags (and no progress
+/// lines), so libass's font choices can be checked afterwards.
+pub fn log_font_choices(args: &mut Vec<String>) {
+    if !args.iter().any(|a| a.contains("subtitles=")) {
+        return;
+    }
+    if let Some(i) = args.iter().position(|a| a == "-loglevel") {
+        if let Some(level) = args.get_mut(i + 1) {
+            *level = "level+info".into();
+        }
+        args.insert(i, "-nostats".into());
+    }
 }
 
 #[cfg(test)]
@@ -332,6 +364,34 @@ mod tests {
                 "out.mp4"
             ]
         );
+    }
+
+    #[test]
+    fn tagged_logs_keep_only_problems() {
+        let log = b"[info] Input #0\n[Parsed_subtitles_0 @ 0x1] [info] fontselect: x\n\
+[h264 @ 0x2] [error] bad thing\n[info] frame= 1\n[fatal] Conversion failed!\n[info] bye\n";
+        assert_eq!(
+            last_lines(log),
+            "[h264 @ 0x2] bad thing / Conversion failed!"
+        );
+        assert_eq!(last_lines(b"a\nb\nc\nd\n"), "b / c / d");
+        let mut args: Vec<String> = ["-loglevel", "warning", "-vf", "subtitles=filename=s.ass"]
+            .map(String::from)
+            .to_vec();
+        log_font_choices(&mut args);
+        assert_eq!(
+            args,
+            [
+                "-nostats",
+                "-loglevel",
+                "level+info",
+                "-vf",
+                "subtitles=filename=s.ass"
+            ]
+        );
+        let mut plain: Vec<String> = ["-loglevel", "warning"].map(String::from).to_vec();
+        log_font_choices(&mut plain);
+        assert_eq!(plain, ["-loglevel", "warning"]);
     }
 
     #[test]

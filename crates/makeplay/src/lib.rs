@@ -9,6 +9,7 @@ pub mod analyze;
 pub mod config;
 pub mod coordinator;
 pub mod embed;
+pub mod fonts;
 pub mod job;
 pub mod library;
 pub mod pool;
