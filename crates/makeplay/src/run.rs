@@ -595,12 +595,7 @@ fn prepare(v: &VideoAnalysis, plan: &Plan, work: &Path) -> Result<Prepared, Stri
             // Styled ASS subtitles may rely on fonts attached to the file.
             let fonts = work.join("fonts");
             std::fs::create_dir_all(&fonts).map_err(|e| e.to_string())?;
-            let _ = Command::new("ffmpeg")
-                .args(["-nostdin", "-v", "quiet", "-dump_attachment:t", "", "-i"])
-                .arg(&v.video)
-                .args(["-t", "0", "-f", "null", "-"])
-                .current_dir(&fonts)
-                .status();
+            dump_fonts(&v.video, &fonts);
             prepared.fonts_dir = Some(fonts);
         }
         SubtitleRef::External { file_name } => {
@@ -695,5 +690,77 @@ mod tests {
             partial_path(Path::new("/o/a/x.mp4")),
             Path::new("/o/a/.x.mp4.partial")
         );
+    }
+}
+
+/// Extract a video's attachments (fonts) into `dir`. `-y` matters: files often attach the
+/// same font twice under one name, and without it ffmpeg silently stops at the first
+/// duplicate, leaving out every font after it.
+fn dump_fonts(video: &Path, dir: &Path) {
+    let _ = Command::new("ffmpeg")
+        .args([
+            "-nostdin",
+            "-y",
+            "-v",
+            "quiet",
+            "-dump_attachment:t",
+            "",
+            "-i",
+        ])
+        .arg(video)
+        .args(["-t", "0", "-f", "null", "-"])
+        .current_dir(dir)
+        .status();
+}
+
+#[cfg(test)]
+mod font_tests {
+    use super::dump_fonts;
+    use std::process::Command;
+
+    #[test]
+    fn fonts_after_a_duplicate_are_extracted() {
+        let Ok(out) = Command::new("ffmpeg").arg("-version").output() else {
+            return;
+        };
+        if !out.status.success() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("makeplay-fonts-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("fonts")).unwrap();
+        // stand-in "fonts": the content doesn't matter for extraction
+        for name in ["a.ttf", "b.ttf", "c.ttf"] {
+            std::fs::write(dir.join(name), name).unwrap();
+        }
+        let video = dir.join("v.mkv");
+        let ok = Command::new("ffmpeg")
+            .current_dir(&dir)
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=d=1:s=64x64",
+            ])
+            .args([
+                "-attach", "a.ttf", "-attach", "b.ttf", "-attach", "a.ttf", "-attach", "c.ttf",
+            ])
+            .args(["-metadata:s:t", "mimetype=font/ttf", "-c:v", "mpeg4"])
+            .arg(&video)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        dump_fonts(&video, &dir.join("fonts"));
+        let mut names: Vec<String> = std::fs::read_dir(dir.join("fonts"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["a.ttf", "b.ttf", "c.ttf"]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
