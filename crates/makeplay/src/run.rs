@@ -595,12 +595,7 @@ fn prepare(v: &VideoAnalysis, plan: &Plan, work: &Path) -> Result<Prepared, Stri
             // Styled ASS subtitles may rely on fonts attached to the file.
             let fonts = work.join("fonts");
             std::fs::create_dir_all(&fonts).map_err(|e| e.to_string())?;
-            let _ = Command::new("ffmpeg")
-                .args(["-nostdin", "-v", "quiet", "-dump_attachment:t", "", "-i"])
-                .arg(&v.video)
-                .args(["-t", "0", "-f", "null", "-"])
-                .current_dir(&fonts)
-                .status();
+            dump_fonts(&v.video, &fonts);
             prepared.fonts_dir = Some(fonts);
         }
         SubtitleRef::External { file_name } => {
@@ -695,5 +690,113 @@ mod tests {
             partial_path(Path::new("/o/a/x.mp4")),
             Path::new("/o/a/.x.mp4.partial")
         );
+    }
+}
+
+/// Extract a video's attachments (fonts) into `dir`, each under its own name. Files often
+/// attach two fonts under the same filename; extracting by name would stop at the
+/// duplicate (or, with -y, overwrite one with the other), so each attachment is saved as
+/// `<position>-<filename>`.
+fn dump_fonts(video: &Path, dir: &Path) {
+    let Ok(out) = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "t"])
+        .args(["-show_entries", "stream_tags=filename", "-of", "csv=p=0"])
+        .arg(video)
+        .output()
+    else {
+        return;
+    };
+    let names: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| l.trim().replace('/', "_"))
+        .collect();
+    if names.is_empty() {
+        return;
+    }
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-nostdin", "-y", "-v", "quiet"]);
+    for (i, name) in names.iter().enumerate() {
+        let name = if name.is_empty() { "font" } else { name };
+        cmd.arg(format!("-dump_attachment:t:{i}"))
+            .arg(dir.join(format!("{i}-{name}")));
+    }
+    let _ = cmd
+        .arg("-i")
+        .arg(video)
+        .args(["-t", "0", "-f", "null", "-"])
+        .status();
+}
+
+#[cfg(test)]
+mod font_tests {
+    use super::dump_fonts;
+    use std::process::Command;
+
+    #[test]
+    fn every_attachment_is_extracted() {
+        let Ok(out) = Command::new("ffmpeg").arg("-version").output() else {
+            return;
+        };
+        if !out.status.success() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("makeplay-fonts-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("fonts")).unwrap();
+        // stand-in "fonts": the content doesn't matter for extraction; "a2" is a different
+        // font attached under the same name as "a"
+        for name in ["a.ttf", "b.ttf", "c.ttf"] {
+            std::fs::write(dir.join(name), name).unwrap();
+        }
+        std::fs::create_dir_all(dir.join("other")).unwrap();
+        std::fs::write(dir.join("other/a.ttf"), "a2").unwrap();
+        let video = dir.join("v.mkv");
+        let ok = Command::new("ffmpeg")
+            .current_dir(&dir)
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=d=1:s=64x64",
+            ])
+            .args([
+                "-attach",
+                "a.ttf",
+                "-attach",
+                "b.ttf",
+                "-attach",
+                "other/a.ttf",
+                "-attach",
+                "c.ttf",
+            ])
+            .args(["-metadata:s:t", "mimetype=font/ttf", "-c:v", "mpeg4"])
+            .arg(&video)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        dump_fonts(&video, &dir.join("fonts"));
+        let mut found: Vec<(String, String)> = std::fs::read_dir(dir.join("fonts"))
+            .unwrap()
+            .map(|e| {
+                let e = e.unwrap();
+                (
+                    e.file_name().to_string_lossy().into_owned(),
+                    std::fs::read_to_string(e.path()).unwrap(),
+                )
+            })
+            .collect();
+        found.sort();
+        let expected = [
+            ("0-a.ttf", "a.ttf"),
+            ("1-b.ttf", "b.ttf"),
+            ("2-a.ttf", "a2"),
+            ("3-c.ttf", "c.ttf"),
+        ];
+        assert_eq!(found, expected.map(|(n, c)| (n.to_string(), c.to_string())));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

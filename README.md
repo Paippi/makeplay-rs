@@ -54,6 +54,15 @@ movies/plays.mp4
 
 Needs `ffmpeg` and `ffprobe` on the `PATH`. Linux (or another Unix).
 
+Burning in subtitles also needs fonts on the machine that runs makeplay. Fonts attached
+to a video are used first, but styled (ASS) subtitles often also name common fonts that
+releases don't attach, usually Arial. Without them, a default font with different widths
+is used and styled text can run off the screen. On Debian or Ubuntu:
+
+```sh
+sudo apt install fonts-liberation   # metric-compatible stand-ins for Arial, Times New Roman, Courier New
+```
+
 ## Layout
 
 - `crates/makeplay-plan`: decides how to convert a video, from canplay's results; pure
