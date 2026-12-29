@@ -13,7 +13,7 @@
 use crate::analyze::{Analysis, VideoAnalysis, analyze};
 use crate::config::{Config, Profile};
 use crate::embed;
-use crate::job::{Job, JobSpec, files_in, last_lines};
+use crate::job::{Job, JobSpec, Step, last_lines};
 use crate::library;
 use crate::pool::Pool;
 use canplay::SubtitleSource;
@@ -579,20 +579,12 @@ fn convert(
     let dir = output.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir).map_err(|e| format!("can't create {}: {e}", dir.display()))?;
     let work = TempDir::new().map_err(|e| format!("can't create a temporary directory: {e}"))?;
-    let prepared = prepare(v, plan, &work.0)?;
 
-    // The job refers to its inputs by placeholder and to prepared files relative to the
-    // working directory, so it runs the same here and on a worker (ADR-0012).
+    // The job refers to its inputs by placeholder, and subtitles and fonts are prepared
+    // in its working directory by its own steps, so it runs the same here and on a
+    // worker (ADR-0012).
     let mut inputs = vec![v.video.clone()];
-    let relative = |p: Option<PathBuf>| p.map(|p| p.strip_prefix(&work.0).unwrap_or(&p).into());
-    let placeholders = Prepared {
-        burn_file: relative(prepared.burn_file),
-        fonts_dir: relative(prepared.fonts_dir),
-        sidecar: prepared.sidecar.map(|s| {
-            inputs.push(s);
-            PathBuf::from("@input1")
-        }),
-    };
+    let (steps, placeholders) = prepare(v, plan, &mut inputs);
     let args = ffmpeg_args(
         plan,
         Path::new("@input0"),
@@ -617,7 +609,8 @@ fn convert(
                     .into_owned()
             })
             .collect(),
-        files: files_in(&work.0),
+        files: Vec::new(),
+        prepare: steps,
         output_ext: plan.container.extension().to_owned(),
         label,
     };
@@ -633,55 +626,53 @@ fn convert(
     Ok(by)
 }
 
-/// Extract or convert subtitles to burn, and the source's fonts, into `work`.
-fn prepare(v: &VideoAnalysis, plan: &Plan, work: &Path) -> Result<Prepared, String> {
+/// The input placeholder for `path`, adding it to `inputs` if it's new.
+fn input(inputs: &mut Vec<PathBuf>, path: PathBuf) -> String {
+    let n = inputs.iter().position(|p| *p == path).unwrap_or_else(|| {
+        inputs.push(path);
+        inputs.len() - 1
+    });
+    format!("@input{n}")
+}
+
+/// The steps that prepare subtitles to burn and the source's fonts in the job's working
+/// directory, and the prepared files as FFmpeg will see them.
+fn prepare(v: &VideoAnalysis, plan: &Plan, inputs: &mut Vec<PathBuf>) -> (Vec<Step>, Prepared) {
     let dir = v.video.parent().unwrap_or(Path::new("."));
     let mut prepared = Prepared::default();
+    let mut steps = Vec::new();
     if let Some(s) = &plan.subtitle
         && let SubtitleRef::External { file_name } = &s.source
     {
-        prepared.sidecar = Some(dir.join(file_name));
+        prepared.sidecar = Some(input(inputs, dir.join(file_name)).into());
     }
-
     let VideoPlan::Encode(e) = &plan.video else {
-        return Ok(prepared);
+        return (steps, prepared);
     };
     let Some(Burn::Text { source }) = &e.burn else {
-        return Ok(prepared);
+        return (steps, prepared);
     };
-    let file = work.join("subtitles.ass");
-    let mut cmd = Command::new("ffmpeg");
-    cmd.args(["-hide_banner", "-nostdin", "-v", "error", "-y"]);
+    let mut args: Vec<String> = ["-hide_banner", "-nostdin", "-v", "error", "-y", "-i"]
+        .map(String::from)
+        .to_vec();
     match source {
         SubtitleRef::Embedded { index } => {
-            cmd.arg("-i")
-                .arg(&v.video)
-                .arg("-map")
-                .arg(format!("0:{index}"));
+            args.extend(["@input0".into(), "-map".into(), format!("0:{index}")]);
             // Styled ASS subtitles may rely on fonts attached to the file.
-            let fonts = work.join("fonts");
-            std::fs::create_dir_all(&fonts).map_err(|e| e.to_string())?;
-            dump_fonts(&v.video, &fonts);
-            prepared.fonts_dir = Some(fonts);
+            steps.push(Step::Fonts {
+                input: 0,
+                dir: "fonts".into(),
+            });
+            prepared.fonts_dir = Some("fonts".into());
         }
         SubtitleRef::External { file_name } => {
-            cmd.arg("-i").arg(dir.join(file_name));
+            args.push(input(inputs, dir.join(file_name)));
         }
     }
-    let out = cmd
-        .args(["-c:s", "ass"])
-        .arg(&file)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !out.status.success() {
-        return Err(format!(
-            "can't prepare subtitles: {}",
-            last_lines(&out.stderr)
-        ));
-    }
-    prepared.burn_file = Some(file);
-    Ok(prepared)
+    args.extend(["-c:s", "ass", "subtitles.ass"].map(String::from));
+    steps.push(Step::Ffmpeg(args));
+    prepared.burn_file = Some("subtitles.ass".into());
+    (steps, prepared)
 }
 
 /// `dir/.name.partial` for `dir/name`: hidden, so scans and players ignore it.
@@ -750,113 +741,5 @@ mod tests {
             partial_path(Path::new("/o/a/x.mp4")),
             Path::new("/o/a/.x.mp4.partial")
         );
-    }
-}
-
-/// Extract a video's attachments (fonts) into `dir`, each under its own name. Files often
-/// attach two fonts under the same filename; extracting by name would stop at the
-/// duplicate (or, with -y, overwrite one with the other), so each attachment is saved as
-/// `<position>-<filename>`.
-fn dump_fonts(video: &Path, dir: &Path) {
-    let Ok(out) = Command::new("ffprobe")
-        .args(["-v", "error", "-select_streams", "t"])
-        .args(["-show_entries", "stream_tags=filename", "-of", "csv=p=0"])
-        .arg(video)
-        .output()
-    else {
-        return;
-    };
-    let names: Vec<String> = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(|l| l.trim().replace('/', "_"))
-        .collect();
-    if names.is_empty() {
-        return;
-    }
-    let mut cmd = Command::new("ffmpeg");
-    cmd.args(["-nostdin", "-y", "-v", "quiet"]);
-    for (i, name) in names.iter().enumerate() {
-        let name = if name.is_empty() { "font" } else { name };
-        cmd.arg(format!("-dump_attachment:t:{i}"))
-            .arg(dir.join(format!("{i}-{name}")));
-    }
-    let _ = cmd
-        .arg("-i")
-        .arg(video)
-        .args(["-t", "0", "-f", "null", "-"])
-        .status();
-}
-
-#[cfg(test)]
-mod font_tests {
-    use super::dump_fonts;
-    use std::process::Command;
-
-    #[test]
-    fn every_attachment_is_extracted() {
-        let Ok(out) = Command::new("ffmpeg").arg("-version").output() else {
-            return;
-        };
-        if !out.status.success() {
-            return;
-        }
-        let dir = std::env::temp_dir().join(format!("makeplay-fonts-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("fonts")).unwrap();
-        // stand-in "fonts": the content doesn't matter for extraction; "a2" is a different
-        // font attached under the same name as "a"
-        for name in ["a.ttf", "b.ttf", "c.ttf"] {
-            std::fs::write(dir.join(name), name).unwrap();
-        }
-        std::fs::create_dir_all(dir.join("other")).unwrap();
-        std::fs::write(dir.join("other/a.ttf"), "a2").unwrap();
-        let video = dir.join("v.mkv");
-        let ok = Command::new("ffmpeg")
-            .current_dir(&dir)
-            .args([
-                "-v",
-                "error",
-                "-y",
-                "-f",
-                "lavfi",
-                "-i",
-                "testsrc=d=1:s=64x64",
-            ])
-            .args([
-                "-attach",
-                "a.ttf",
-                "-attach",
-                "b.ttf",
-                "-attach",
-                "other/a.ttf",
-                "-attach",
-                "c.ttf",
-            ])
-            .args(["-metadata:s:t", "mimetype=font/ttf", "-c:v", "mpeg4"])
-            .arg(&video)
-            .status()
-            .unwrap()
-            .success();
-        assert!(ok);
-        dump_fonts(&video, &dir.join("fonts"));
-        let mut found: Vec<(String, String)> = std::fs::read_dir(dir.join("fonts"))
-            .unwrap()
-            .map(|e| {
-                let e = e.unwrap();
-                (
-                    e.file_name().to_string_lossy().into_owned(),
-                    std::fs::read_to_string(e.path()).unwrap(),
-                )
-            })
-            .collect();
-        found.sort();
-        let expected = [
-            ("0-a.ttf", "a.ttf"),
-            ("1-b.ttf", "b.ttf"),
-            ("2-a.ttf", "a2"),
-            ("3-c.ttf", "c.ttf"),
-        ];
-        assert_eq!(found, expected.map(|(n, c)| (n.to_string(), c.to_string())));
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

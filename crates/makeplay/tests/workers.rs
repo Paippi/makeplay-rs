@@ -321,3 +321,122 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
     }
     out
 }
+
+#[test]
+fn fonts_and_subtitles_are_read_over_http() {
+    use makeplay::job::{Job, JobSpec, dump_fonts};
+    use makeplay::pool::Pool;
+    if !has_ffmpeg() {
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("makeplay-http-fonts-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    for (name, content) in [("a.ttf", "one"), ("b.ttf", "two")] {
+        std::fs::write(root.join(name), content).unwrap();
+    }
+    std::fs::write(
+        root.join("s.srt"),
+        "1\n00:00:00,000 --> 00:00:01,000\nHello\n",
+    )
+    .unwrap();
+    let video = root.join("v.mkv");
+    let ok = Command::new("ffmpeg")
+        .current_dir(&root)
+        .args([
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=d=1:s=64x64",
+        ])
+        .args(["-i", "s.srt", "-attach", "a.ttf", "-attach", "b.ttf"])
+        .args([
+            "-metadata:s:t",
+            "mimetype=font/ttf",
+            "-c:v",
+            "mpeg4",
+            "-c:s",
+            "ass",
+        ])
+        .arg(&video)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok);
+
+    let port = port();
+    let token = "0123456789abcdef0123".to_string();
+    let pool = Arc::new(Pool::new(0, |_| {}));
+    makeplay::coordinator::start(
+        &format!("127.0.0.1:{port}"),
+        token.clone(),
+        Arc::clone(&pool),
+    )
+    .unwrap();
+    let p = Arc::clone(&pool);
+    let work = root.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let job = Job {
+        spec: JobSpec {
+            args: vec![],
+            inputs: vec!["v.mkv".into()],
+            files: vec![],
+            prepare: vec![],
+            output_ext: "mkv".into(),
+            label: "v".into(),
+        },
+        inputs: vec![video.clone()],
+        work: work.clone(),
+        output: root.join("out.mkv"),
+    };
+    std::thread::spawn(move || p.convert(job));
+    let offer = loop {
+        if let Some(o) = pool.worker_next("t", Duration::from_secs(1)) {
+            break o;
+        }
+    };
+    let url = format!(
+        "http://127.0.0.1:{port}/v1/leases/{}/inputs/0/v.mkv",
+        offer.lease
+    );
+    let options = vec![
+        "-headers".to_string(),
+        format!("Authorization: Bearer {token}\r\n"),
+    ];
+    let fonts = root.join("fonts");
+    dump_fonts(&url, &options, &fonts).unwrap();
+    let mut found: Vec<String> = std::fs::read_dir(&fonts)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    found.sort();
+    assert_eq!(found, ["0-a.ttf", "1-b.ttf"]);
+    assert_eq!(
+        std::fs::read_to_string(fonts.join("1-b.ttf")).unwrap(),
+        "two"
+    );
+
+    // the subtitle track, extracted over HTTP as a worker's prepare step does
+    let ok = Command::new("ffmpeg")
+        .args(["-v", "error", "-y"])
+        .args(&options)
+        .args(["-i", &url, "-map", "0:1", "-c:s", "ass"])
+        .arg(root.join("s.ass"))
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok);
+    assert!(
+        std::fs::read_to_string(root.join("s.ass"))
+            .unwrap()
+            .contains("Hello")
+    );
+
+    // without the token: refused
+    assert!(dump_fonts(&url, &[], &root.join("nofonts")).is_err());
+    pool.worker_release(offer.lease);
+    let _ = std::fs::remove_dir_all(&root);
+}

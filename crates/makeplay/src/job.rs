@@ -2,15 +2,27 @@
 //! (ADR-0012).
 //!
 //! Arguments equal to `@input<n>` stand for the job's inputs (the source video and a
-//! subtitle sidecar), `@output` for the output file. Prepared files (subtitles to burn,
-//! fonts) are named relative to the working directory, FFmpeg's current directory.
+//! subtitle sidecar), `@output` for the output file. Before the conversion, the job's
+//! [`Step`]s prepare subtitles to burn and fonts in the working directory, FFmpeg's
+//! current directory, where the conversion refers to them by relative paths.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 /// Version of the coordinator/worker protocol; both sides must agree.
-pub const PROTOCOL: u32 = 1;
+pub const PROTOCOL: u32 = 2;
+
+/// Preparation before the conversion, run in the working directory.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Step {
+    /// Run FFmpeg with these arguments (placeholders as in [`JobSpec::args`]), e.g. to
+    /// extract a subtitle track.
+    Ffmpeg(Vec<String>),
+    /// Extract the fonts attached to an input into `dir`, each as `<position>-<name>`.
+    Fonts { input: usize, dir: String },
+}
 
 /// What a worker receives.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -21,6 +33,9 @@ pub struct JobSpec {
     pub inputs: Vec<String>,
     /// Files to put in the working directory before running, relative to it.
     pub files: Vec<String>,
+    /// Steps to run before the conversion.
+    #[serde(default)]
+    pub prepare: Vec<Step>,
     /// Extension of the output file, e.g. `mp4`.
     pub output_ext: String,
     /// What's being converted, for messages: `path/in/library.mkv: profile`.
@@ -28,25 +43,13 @@ pub struct JobSpec {
 }
 
 impl JobSpec {
-    /// The arguments with `@input<n>` and `@output` replaced.
-    pub fn resolve(&self, input: impl Fn(usize) -> String, output: &str) -> Vec<String> {
-        self.args
-            .iter()
-            .map(|a| {
-                if a == "@output" {
-                    output.to_owned()
-                } else if let Some(n) = a.strip_prefix("@input").and_then(|n| n.parse().ok()) {
-                    input(n)
-                } else {
-                    a.clone()
-                }
-            })
-            .collect()
-    }
-
     /// Check that the job's files stay inside the working directory.
     pub fn validate(&self) -> Result<(), String> {
-        for f in &self.files {
+        let fonts = self.prepare.iter().filter_map(|s| match s {
+            Step::Fonts { dir, .. } => Some(dir),
+            Step::Ffmpeg(_) => None,
+        });
+        for f in self.files.iter().chain(fonts) {
             let p = Path::new(f);
             let inside = !f.is_empty() && p.components().all(|c| matches!(c, Component::Normal(_)));
             if !inside {
@@ -83,14 +86,30 @@ impl Job {
                 .to_string_lossy()
                 .into_owned()
         };
-        let args = self
-            .spec
-            .resolve(|n| absolute(&self.inputs[n]), &absolute(&self.output));
-        let out = Command::new("ffmpeg")
-            .args(&args)
-            .current_dir(&self.work)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
+        let inputs = Inputs {
+            path: &|n| self.inputs.get(n).map(|p| absolute(p)).unwrap_or_default(),
+            options: &[],
+        };
+        for step in &self.spec.prepare {
+            match step {
+                Step::Ffmpeg(args) => {
+                    let out = ffmpeg(&resolve(args, &inputs, ""), &self.work)
+                        .output()
+                        .map_err(|e| format!("can't run ffmpeg: {e}"))?;
+                    if !out.status.success() {
+                        return Err(format!(
+                            "can't prepare subtitles: {}",
+                            last_lines(&out.stderr)
+                        ));
+                    }
+                }
+                Step::Fonts { input, dir } => {
+                    dump_fonts(&(inputs.path)(*input), &[], &self.work.join(dir))?;
+                }
+            }
+        }
+        let args = resolve(&self.spec.args, &inputs, &absolute(&self.output));
+        let out = ffmpeg(&args, &self.work)
             .output()
             .map_err(|e| format!("can't run ffmpeg: {e}"))?;
         if out.status.success() {
@@ -105,6 +124,90 @@ impl Job {
     pub fn file(&self, n: usize) -> Option<PathBuf> {
         self.spec.files.get(n).map(|f| self.work.join(f))
     }
+}
+
+/// How a job's inputs are reached: their paths or URLs, and options FFmpeg needs before
+/// each (for URLs: the token, reconnecting).
+pub struct Inputs<'a> {
+    pub path: &'a dyn Fn(usize) -> String,
+    pub options: &'a [String],
+}
+
+/// `args` with `@input<n>` and `@output` replaced, and the input options put before each
+/// input.
+pub fn resolve(args: &[String], inputs: &Inputs, output: &str) -> Vec<String> {
+    let input = |a: &str| {
+        a.strip_prefix("@input")
+            .and_then(|n| n.parse::<usize>().ok())
+    };
+    let mut out = Vec::with_capacity(args.len() + 8);
+    for (i, a) in args.iter().enumerate() {
+        if a == "-i" && args.get(i + 1).is_some_and(|n| input(n).is_some()) {
+            out.extend(inputs.options.iter().cloned());
+        }
+        if a == "@output" {
+            out.push(output.to_owned());
+        } else if let Some(n) = input(a) {
+            out.push((inputs.path)(n));
+        } else {
+            out.push(a.clone());
+        }
+    }
+    out
+}
+
+/// An FFmpeg command running in `dir`, without stdin and stdout.
+pub fn ffmpeg(args: &[String], dir: &Path) -> Command {
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(args)
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
+    cmd
+}
+
+/// Extract the attachments (fonts) of `input`, a path or URL read with `options`, into
+/// `dir`. Files often attach two fonts under the same filename; extracting by name would
+/// stop at the duplicate (or, with -y, overwrite one with the other), so each is saved as
+/// `<position>-<filename>`. The directory is created even if there are none.
+pub fn dump_fonts(input: &str, options: &[String], dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("can't create {}: {e}", dir.display()))?;
+    let out = Command::new("ffprobe")
+        .args(["-v", "error"])
+        .args(options)
+        .args(["-select_streams", "t"])
+        .args(["-show_entries", "stream_tags=filename", "-of", "csv=p=0"])
+        .arg(input)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("can't run ffprobe: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("can't list the fonts: {}", last_lines(&out.stderr)));
+    }
+    let names: Vec<String> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(|l| l.trim().replace('/', "_"))
+        .collect();
+    if names.is_empty() {
+        return Ok(());
+    }
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args(["-nostdin", "-y", "-v", "quiet"]);
+    for (i, name) in names.iter().enumerate() {
+        let name = if name.is_empty() { "font" } else { name };
+        cmd.arg(format!("-dump_attachment:t:{i}"))
+            .arg(dir.join(format!("{i}-{name}")));
+    }
+    // FFmpeg exits with an error after dumping (there's no output); the files are what
+    // counts.
+    let _ = cmd
+        .args(options)
+        .arg("-i")
+        .arg(input)
+        .args(["-t", "0", "-f", "null", "-"])
+        .stdin(Stdio::null())
+        .output();
+    Ok(())
 }
 
 /// Every file under `dir`, relative to it, sorted.
@@ -151,6 +254,7 @@ mod tests {
             .to_vec(),
             inputs: vec!["a.mkv".into(), "a.en.srt".into()],
             files: files.iter().map(|f| f.to_string()).collect(),
+            prepare: vec![],
             output_ext: "mp4".into(),
             label: "a.mkv: pi".into(),
         }
@@ -159,11 +263,36 @@ mod tests {
     #[test]
     fn placeholders_are_replaced() {
         let s = spec(&[]);
+        let local = Inputs {
+            path: &|n| format!("/v/{n}"),
+            options: &[],
+        };
         assert_eq!(
-            s.resolve(|n| format!("http://x/{n}"), "out.mp4"),
+            resolve(&s.args, &local, "out.mp4"),
             [
                 "-i",
+                "/v/0",
+                "-i",
+                "/v/1",
+                "-vf",
+                "subtitles=s.ass",
+                "out.mp4"
+            ]
+        );
+        let opts = ["-headers".to_string(), "x".to_string()];
+        let remote = Inputs {
+            path: &|n| format!("http://x/{n}"),
+            options: &opts,
+        };
+        assert_eq!(
+            resolve(&s.args, &remote, "out.mp4"),
+            [
+                "-headers",
+                "x",
+                "-i",
                 "http://x/0",
+                "-headers",
+                "x",
                 "-i",
                 "http://x/1",
                 "-vf",
@@ -182,5 +311,85 @@ mod tests {
         let mut s = spec(&[]);
         s.output_ext = "mp4/../x".into();
         assert!(s.validate().is_err());
+        let mut s = spec(&[]);
+        s.prepare = vec![Step::Fonts {
+            input: 0,
+            dir: "../fonts".into(),
+        }];
+        assert!(s.validate().is_err());
+    }
+}
+
+#[cfg(test)]
+mod font_tests {
+    use super::dump_fonts;
+    use std::process::Command;
+
+    #[test]
+    fn every_attachment_is_extracted() {
+        let Ok(out) = Command::new("ffmpeg").arg("-version").output() else {
+            return;
+        };
+        if !out.status.success() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("makeplay-fonts-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("fonts")).unwrap();
+        // stand-in "fonts": the content doesn't matter for extraction; "a2" is a different
+        // font attached under the same name as "a"
+        for name in ["a.ttf", "b.ttf", "c.ttf"] {
+            std::fs::write(dir.join(name), name).unwrap();
+        }
+        std::fs::create_dir_all(dir.join("other")).unwrap();
+        std::fs::write(dir.join("other/a.ttf"), "a2").unwrap();
+        let video = dir.join("v.mkv");
+        let ok = Command::new("ffmpeg")
+            .current_dir(&dir)
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=d=1:s=64x64",
+            ])
+            .args([
+                "-attach",
+                "a.ttf",
+                "-attach",
+                "b.ttf",
+                "-attach",
+                "other/a.ttf",
+                "-attach",
+                "c.ttf",
+            ])
+            .args(["-metadata:s:t", "mimetype=font/ttf", "-c:v", "mpeg4"])
+            .arg(&video)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        dump_fonts(&video.to_string_lossy(), &[], &dir.join("fonts")).unwrap();
+        let mut found: Vec<(String, String)> = std::fs::read_dir(dir.join("fonts"))
+            .unwrap()
+            .map(|e| {
+                let e = e.unwrap();
+                (
+                    e.file_name().to_string_lossy().into_owned(),
+                    std::fs::read_to_string(e.path()).unwrap(),
+                )
+            })
+            .collect();
+        found.sort();
+        let expected = [
+            ("0-a.ttf", "a.ttf"),
+            ("1-b.ttf", "b.ttf"),
+            ("2-a.ttf", "a2"),
+            ("3-c.ttf", "c.ttf"),
+        ];
+        assert_eq!(found, expected.map(|(n, c)| (n.to_string(), c.to_string())));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

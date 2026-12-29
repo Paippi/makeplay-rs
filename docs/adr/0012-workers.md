@@ -27,15 +27,19 @@ configuration, watch mode also listens on HTTP (`listen`, LAN only) for workers.
 `makeplay worker --server <url>` and need no configuration file and no library access.
 Requests carry a shared token (`Authorization: Bearer`), from `token_file` on both sides.
 
-**A job is a ready-made FFmpeg command, not a plan.** The coordinator analyses the video,
-prepares subtitles and fonts (as before), and builds the FFmpeg arguments with
-placeholders:
+**A job is a ready-made FFmpeg command, not a plan.** The coordinator analyses the video
+and builds the FFmpeg arguments with placeholders:
 
 - `@input0`, `@input1`: the source video and a subtitle sidecar. Locally these become the
   files' paths; a worker replaces them with URLs on the coordinator, which FFmpeg reads with
   HTTP range requests (seeking works, nothing is copied first).
-- Prepared files (the subtitles to burn, the fonts) are named relative to the job's working
-  directory, which is FFmpeg's current directory. A worker downloads them first.
+- Subtitles to burn and the source's fonts are prepared by the job's own steps (an FFmpeg
+  command extracting the track, a font extraction) in the job's working directory, which
+  is FFmpeg's current directory, and named relative to it. Steps use the same input
+  placeholders, so whoever runs the job prepares them, reading the source the same way as
+  the conversion. (At first the coordinator prepared them and workers downloaded the
+  files; that read each episode on the slow server before a worker could start, and made
+  restarts slow.)
 - `@output`: the output file. Locally the hidden partial file next to the final output
   (ADR-0006); a worker writes a local file and uploads it when FFmpeg succeeds.
 

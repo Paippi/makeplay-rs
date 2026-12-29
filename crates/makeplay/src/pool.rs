@@ -385,6 +385,7 @@ mod tests {
                 .collect(),
                 inputs: vec![],
                 files: vec![],
+                prepare: vec![],
                 output_ext: "wav".into(),
                 label: name.into(),
             },
