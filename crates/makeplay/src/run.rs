@@ -564,13 +564,21 @@ fn link_with_subtitles(video: &Path, a: &Analysis) -> Result<Option<PathBuf>, St
 fn link(source: &Path, output: &Path) -> Result<(), String> {
     let dir = output.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir).map_err(|e| format!("can't create {}: {e}", dir.display()))?;
+    // Already a hard link to it: nothing to do. (Renaming a second link to the same file
+    // over it would do nothing and leave the temporary link behind.)
+    if same_file(source, output) {
+        return Ok(());
+    }
     let tmp = partial_path(output);
     let _ = std::fs::remove_file(&tmp);
     if std::fs::hard_link(source, &tmp).is_err() {
         std::os::unix::fs::symlink(relative_path(dir, source), &tmp)
             .map_err(|e| format!("can't link {}: {e}", output.display()))?;
     }
-    std::fs::rename(&tmp, output).map_err(|e| format!("can't create {}: {e}", output.display()))
+    let result = std::fs::rename(&tmp, output)
+        .map_err(|e| format!("can't create {}: {e}", output.display()));
+    let _ = std::fs::remove_file(&tmp);
+    result
 }
 
 /// `video`'s path in the library, for messages.
@@ -752,6 +760,26 @@ mod tests {
             relative_path(Path::new("/v"), Path::new("/v/x.mkv")),
             Path::new("x.mkv")
         );
+    }
+
+    #[test]
+    fn linking_again_leaves_nothing_behind() {
+        let d = std::env::temp_dir().join(format!("makeplay-relink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("out")).unwrap();
+        std::fs::write(d.join("v.mkv"), "v").unwrap();
+        std::fs::write(d.join("w.mkv"), "w").unwrap();
+        let out = d.join("out/v.mkv");
+        for source in ["v.mkv", "v.mkv", "w.mkv", "w.mkv"] {
+            link(&d.join(source), &out).unwrap();
+            assert!(same_file(&d.join(source), &out));
+            let names: Vec<_> = std::fs::read_dir(d.join("out"))
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert_eq!(names, ["v.mkv"], "after linking {source}");
+        }
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
