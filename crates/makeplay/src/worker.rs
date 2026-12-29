@@ -5,7 +5,7 @@
 //! seconds; when stopped (SIGTERM, Ctrl-C) it kills FFmpeg and gives the job back.
 
 use crate::coordinator::{Hello, POLL};
-use crate::job::{JobSpec, PROTOCOL, last_lines};
+use crate::job::{Inputs, JobSpec, PROTOCOL, Step, dump_fonts, ffmpeg, last_lines, resolve};
 use crate::pool::Offer;
 use std::fs::File;
 use std::io::Read;
@@ -214,38 +214,27 @@ fn encode(name: &str) -> String {
         .collect()
 }
 
-/// The FFmpeg arguments for `spec` on this worker: inputs as URLs on the coordinator, read
-/// with the token and reconnecting after network errors.
-fn worker_args(spec: &JobSpec, client: &Client, lease: u64, output: &str) -> Vec<String> {
-    let resolved = spec.resolve(
-        |n| {
-            let name = spec.inputs.get(n).map(String::as_str).unwrap_or("input");
-            client.url(&format!("leases/{lease}/inputs/{n}/{}", encode(name)))
-        },
-        output,
-    );
-    let mut args = Vec::with_capacity(resolved.len() + 16);
-    let mut iter = resolved.into_iter().peekable();
-    while let Some(a) = iter.next() {
-        let next_is_ours = iter.peek().is_some_and(|n| n.starts_with(&client.server));
-        if a == "-i" && next_is_ours {
-            args.extend(
-                [
-                    "-headers",
-                    &format!("Authorization: {}\r\n", client.auth),
-                    "-reconnect",
-                    "1",
-                    "-reconnect_on_network_error",
-                    "1",
-                    "-reconnect_delay_max",
-                    "30",
-                ]
-                .map(String::from),
-            );
-        }
-        args.push(a);
-    }
-    args
+/// The URL of a job's input on the coordinator.
+fn input_url(spec: &JobSpec, client: &Client, lease: u64, n: usize) -> String {
+    let name = spec.inputs.get(n).map(String::as_str).unwrap_or("input");
+    client.url(&format!("leases/{lease}/inputs/{n}/{}", encode(name)))
+}
+
+/// Options for FFmpeg reading from the coordinator: the token, and reconnecting after
+/// network errors.
+fn input_options(client: &Client) -> Vec<String> {
+    [
+        "-headers",
+        &format!("Authorization: {}\r\n", client.auth),
+        "-reconnect",
+        "1",
+        "-reconnect_on_network_error",
+        "1",
+        "-reconnect_delay_max",
+        "30",
+    ]
+    .map(String::from)
+    .to_vec()
 }
 
 /// A working directory removed on drop.
@@ -279,7 +268,105 @@ fn work(client: &Client, offer: Offer) {
     }
 }
 
-/// Convert and upload. `Ok(false)`: the coordinator took the job back.
+/// How a supervised FFmpeg run ended.
+enum Ended {
+    Done,
+    Failed(String),
+    /// The coordinator took the job back.
+    TakenBack,
+}
+
+/// Run `cmd`, sending heartbeats for `lease` meanwhile. Kills it when stopping, when the
+/// coordinator takes the job back, or when the coordinator has been unreachable for
+/// longer than a lease.
+fn supervise(
+    client: &Client,
+    lease: u64,
+    mut cmd: Command,
+    beats: &mut Heartbeats,
+) -> Result<Ended, String> {
+    let mut child = cmd
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("can't run ffmpeg: {e}"))?;
+    let stderr = collect(&mut child);
+    let kill = |child: &mut Child| {
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+    loop {
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            if status.success() {
+                return Ok(Ended::Done);
+            }
+            let text = stderr.lock().map(|s| last_lines(&s)).unwrap_or_default();
+            return Ok(Ended::Failed(text));
+        }
+        if stopping() {
+            kill(&mut child);
+            return Err("stopped".into());
+        }
+        match beats.beat(client, lease) {
+            Beat::Ok => {}
+            Beat::Gone => {
+                kill(&mut child);
+                return Ok(Ended::TakenBack);
+            }
+            Beat::Lost => {
+                kill(&mut child);
+                return Err("lost the coordinator".into());
+            }
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+enum Beat {
+    Ok,
+    Gone,
+    Lost,
+}
+
+/// Heartbeats every [`HEARTBEAT`], tolerating short outages.
+struct Heartbeats {
+    last: Instant,
+    unreachable_since: Option<Instant>,
+}
+
+impl Heartbeats {
+    fn new() -> Self {
+        Self {
+            last: Instant::now(),
+            unreachable_since: None,
+        }
+    }
+
+    fn beat(&mut self, client: &Client, lease: u64) -> Beat {
+        if self.last.elapsed() < HEARTBEAT {
+            return Beat::Ok;
+        }
+        self.last = Instant::now();
+        match client.post(&format!("leases/{lease}/heartbeat"), "") {
+            Ok(200) => {
+                self.unreachable_since = None;
+                Beat::Ok
+            }
+            Ok(410) => Beat::Gone,
+            _ => {
+                // A short outage is fine: FFmpeg reconnects too. After the lease would
+                // have expired, the job is someone else's.
+                let since = *self.unreachable_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= crate::pool::LEASE {
+                    Beat::Lost
+                } else {
+                    Beat::Ok
+                }
+            }
+        }
+    }
+}
+
+/// Prepare, convert and upload. `Ok(false)`: the coordinator took the job back.
 fn convert(client: &Client, lease: u64, job: &JobSpec) -> Result<bool, String> {
     job.validate()?;
     let dir = WorkDir(
@@ -294,54 +381,35 @@ fn convert(client: &Client, lease: u64, job: &JobSpec) -> Result<bool, String> {
             .map_err(|e| format!("can't download {f}: {e}"))?;
     }
 
-    let output = format!("output.{}", job.output_ext);
-    let mut child = Command::new("ffmpeg")
-        .args(worker_args(job, client, lease, &output))
-        .current_dir(&dir.0)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("can't run ffmpeg: {e}"))?;
-    let stderr = collect(&mut child);
-
-    let mut last_beat = Instant::now();
-    let mut unreachable_since: Option<Instant> = None;
-    let status = loop {
-        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
-            break status;
-        }
-        if stopping() {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err("stopped".into());
-        }
-        if last_beat.elapsed() >= HEARTBEAT {
-            last_beat = Instant::now();
-            match client.post(&format!("leases/{lease}/heartbeat"), "") {
-                Ok(200) => unreachable_since = None,
-                Ok(410) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Ok(false);
-                }
-                _ => {
-                    // A short outage is fine: FFmpeg reconnects too. After the lease would
-                    // have expired, the job is someone else's.
-                    let since = *unreachable_since.get_or_insert_with(Instant::now);
-                    if since.elapsed() >= crate::pool::LEASE {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err("lost the coordinator".into());
-                    }
+    let options = input_options(client);
+    let url = |n: usize| input_url(job, client, lease, n);
+    let inputs = Inputs {
+        path: &url,
+        options: &options,
+    };
+    let mut beats = Heartbeats::new();
+    for step in &job.prepare {
+        match step {
+            Step::Ffmpeg(args) => {
+                let cmd = ffmpeg(&resolve(args, &inputs, ""), &dir.0);
+                match supervise(client, lease, cmd, &mut beats)? {
+                    Ended::Done => {}
+                    Ended::Failed(e) => return Err(format!("can't prepare subtitles: {e}")),
+                    Ended::TakenBack => return Ok(false),
                 }
             }
+            Step::Fonts { input, dir: fonts } => {
+                dump_fonts(&url(*input), &options, &dir.0.join(fonts))?;
+            }
         }
-        std::thread::sleep(Duration::from_millis(500));
-    };
-    if !status.success() {
-        let text = stderr.lock().map(|s| last_lines(&s)).unwrap_or_default();
-        return Err(format!("ffmpeg failed: {text}"));
+    }
+
+    let output = format!("output.{}", job.output_ext);
+    let cmd = ffmpeg(&resolve(&job.args, &inputs, &output), &dir.0);
+    match supervise(client, lease, cmd, &mut beats)? {
+        Ended::Done => {}
+        Ended::Failed(e) => return Err(format!("ffmpeg failed: {e}")),
+        Ended::TakenBack => return Ok(false),
     }
 
     let file = dir.0.join(&output);
@@ -392,41 +460,21 @@ mod tests {
             auth: "Bearer t".into(),
         };
         let spec = JobSpec {
-            args: [
-                "-y", "-i", "@input0", "-i", "@input1", "-f", "mp4", "@output",
-            ]
-            .map(String::from)
-            .to_vec(),
+            args: vec![],
             inputs: vec!["Fire Force 01.mkv".into(), "a.en.srt".into()],
             files: vec![],
+            prepare: vec![],
             output_ext: "mp4".into(),
             label: String::new(),
         };
-        let args = worker_args(&spec, &client, 7, "output.mp4");
-        let http = [
-            "-headers",
-            "Authorization: Bearer t\r\n",
-            "-reconnect",
-            "1",
-            "-reconnect_on_network_error",
-            "1",
-            "-reconnect_delay_max",
-            "30",
-        ];
-        let mut want = vec!["-y"];
-        want.extend(http);
-        want.extend([
-            "-i",
-            "http://srv:8740/v1/leases/7/inputs/0/Fire%20Force%2001.mkv",
-        ]);
-        want.extend(http);
-        want.extend([
-            "-i",
-            "http://srv:8740/v1/leases/7/inputs/1/a.en.srt",
-            "-f",
-            "mp4",
-            "output.mp4",
-        ]);
-        assert_eq!(args, want);
+        assert_eq!(
+            input_url(&spec, &client, 7, 0),
+            "http://srv:8740/v1/leases/7/inputs/0/Fire%20Force%2001.mkv"
+        );
+        assert_eq!(
+            input_url(&spec, &client, 7, 1),
+            "http://srv:8740/v1/leases/7/inputs/1/a.en.srt"
+        );
+        assert_eq!(input_options(&client)[1], "Authorization: Bearer t\r\n");
     }
 }
