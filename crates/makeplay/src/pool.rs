@@ -97,6 +97,8 @@ struct Inner {
     seen: HashMap<String, Instant>,
     /// Problems each worker reported, to log changes.
     problems: HashMap<String, Vec<String>>,
+    /// What each worker lacks, as it last said.
+    lacks: HashMap<String, Vec<Lack>>,
 }
 
 impl Inner {
@@ -396,13 +398,17 @@ impl Pool {
                 let needs = &inner.jobs[&id].needs;
                 inner.idle.iter().any(|(_, lacks)| can_run(needs, lacks))
             };
-            // connected workers it hasn't failed on yet
+            // connected workers that can run it and haven't failed on it yet
             let others = {
-                let failed = &inner.jobs[&id].failed;
+                let e = &inner.jobs[&id];
                 inner
                     .seen
                     .iter()
-                    .filter(|(w, t)| t.elapsed() < SEEN && !failed.iter().any(|(f, _)| f == *w))
+                    .filter(|(w, t)| {
+                        t.elapsed() < SEEN
+                            && !e.failed.iter().any(|(f, _)| f == *w)
+                            && can_run(&e.needs, inner.lacks.get(*w).map_or(&[], Vec::as_slice))
+                    })
                     .count()
             };
             let entry = inner.jobs.get_mut(&id).expect("only removed here");
@@ -486,6 +492,7 @@ impl Pool {
         let mut inner = self.lock();
         self.saw(&mut inner, worker);
         inner.idle.push((worker.to_owned(), lacks.to_vec()));
+        inner.lacks.insert(worker.to_owned(), lacks.to_vec());
         // jobs waiting for this machine may now go to the worker instead
         self.cond.notify_all();
         let offer = loop {
@@ -1035,7 +1042,27 @@ mod tests {
         pc.join().unwrap();
         server.join().unwrap();
 
+        // the only other worker can't run it: no waiting for it
+        pool.lock().seen.remove("server");
+        let p = Arc::clone(&pool);
+        let bare = std::thread::spawn(move || {
+            assert!(
+                p.worker_next("bare", &[Lack::Libx264], Duration::from_millis(200))
+                    .is_none()
+            );
+            let offer = p.worker_next("pc", &[], Duration::from_secs(5)).unwrap();
+            p.worker_failed(offer.lease, "pc broke".into());
+        });
+        // (never run here: an argument naming the encoder is enough)
+        let mut needs_x264 = job(&d, "z");
+        needs_x264.spec.args.push("libx264".into());
+        let result = pool.convert(needs_x264);
+        bare.join().unwrap();
+        assert_eq!(result, Err("failed on pc: pc broke".into()));
+        pool.lock().seen.remove("bare");
+
         // every connected worker fails: the video fails, with each error
+        pool.saw(&mut pool.lock(), "server");
         let p = Arc::clone(&pool);
         let both = std::thread::spawn(move || {
             for w in ["pc", "server"] {
