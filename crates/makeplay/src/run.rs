@@ -346,6 +346,46 @@ fn run<'a>(
         .collect())
 }
 
+/// Where a video stands for a profile, from its record, without probing.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Record {
+    /// The output is a link to the video (or the video itself).
+    Linked,
+    Converted,
+    /// To be done: new, changed since, or its output is missing.
+    Todo(&'static str),
+    /// Failed, and the video hasn't changed since.
+    Failed(String),
+}
+
+/// `video`'s record for `profile`.
+pub fn record(config: &Config, profile: &Profile, video: &Path) -> Record {
+    let Ok(id) = SourceId::of(video) else {
+        return Record::Todo("can't read it");
+    };
+    let Some(state) = load_state(&state_path(config, profile, video)) else {
+        return Record::Todo("new");
+    };
+    if state.source != id {
+        return Record::Todo("changed");
+    }
+    if let Some(e) = state.error {
+        return Record::Failed(e);
+    }
+    let output_ok = state.output.as_deref().is_some_and(Path::exists)
+        && state.subtitles.as_deref().is_none_or(Path::exists);
+    match state.output {
+        Some(o) if output_ok => {
+            if same_file(video, &o) {
+                Record::Linked
+            } else {
+                Record::Converted
+            }
+        }
+        _ => Record::Todo("output missing"),
+    }
+}
+
 /// What `adopt` found for one profile.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Adopted {
@@ -639,6 +679,7 @@ fn convert(
         prepare: steps,
         output_ext: plan.container.extension().to_owned(),
         label,
+        duration: v.probe.format.duration,
     };
     let partial = partial_path(output);
     let by = pool.convert(Job {

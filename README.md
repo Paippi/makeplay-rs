@@ -20,6 +20,10 @@ cargo run --release -p makeplay -- plan --commands movie.mkv
 cargo run --release -p makeplay -- run                   # do it
 ```
 
+`makeplay status` shows where the library stands for each profile (up to date, to do,
+failed; `--todo` and `--failed` list them) and, with workers, what each one is converting,
+how far it's got and how long is left. It only reads makeplay's records, so it's quick.
+
 makeplay reads `makeplay.toml` from the current folder if there is one, otherwise
 `~/.config/makeplay/makeplay.toml`; `--config` (or `MAKEPLAY_CONFIG`) names another.
 

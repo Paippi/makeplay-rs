@@ -7,8 +7,11 @@
 //! current directory, where the conversion refers to them by relative paths.
 
 use serde::{Deserialize, Serialize};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 /// Version of the coordinator/worker protocol; both sides must agree.
 pub const PROTOCOL: u32 = 2;
@@ -40,6 +43,84 @@ pub struct JobSpec {
     pub output_ext: String,
     /// What's being converted, for messages: `path/in/library.mkv: profile`.
     pub label: String,
+    /// The source's duration in seconds, for progress.
+    #[serde(default)]
+    pub duration: Option<f64>,
+}
+
+/// How far a job has got.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct Progress {
+    /// Still preparing subtitles and fonts.
+    pub preparing: bool,
+    /// Seconds of the video converted so far.
+    pub done_secs: Option<f64>,
+}
+
+/// A job's progress as it's reported, with the first measurement for estimating speed.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Live {
+    pub progress: Progress,
+    first: Option<(Instant, f64)>,
+    last: Option<(Instant, f64)>,
+}
+
+impl Live {
+    pub fn report(&mut self, p: Progress) {
+        self.progress = p;
+        if let Some(d) = p.done_secs {
+            let now = Instant::now();
+            if self.first.is_none() {
+                self.first = Some((now, d));
+            }
+            self.last = Some((now, d));
+        }
+    }
+
+    /// Percent done and seconds left, for a video of `duration` seconds. The time left
+    /// needs 20 s of measurements.
+    pub fn estimate(&self, duration: Option<f64>) -> (Option<f64>, Option<f64>) {
+        let (Some(total), Some((_, done))) = (duration.filter(|d| *d > 0.0), self.last) else {
+            return (None, None);
+        };
+        let percent = (done / total * 100.0).clamp(0.0, 100.0);
+        let left = match (self.first, self.last) {
+            (Some((t0, d0)), Some((t1, d1))) if (t1 - t0).as_secs() >= 20 && d1 > d0 => {
+                let speed = (d1 - d0) / (t1 - t0).as_secs_f64();
+                Some(((total - done).max(0.0) / speed).max(0.0))
+            }
+            _ => None,
+        };
+        (Some(percent), left)
+    }
+}
+
+pub type SharedLive = Arc<Mutex<Live>>;
+
+/// Options making FFmpeg write its progress to stdout every few seconds.
+pub const PROGRESS_ARGS: [&str; 4] = ["-progress", "pipe:1", "-stats_period", "5"];
+
+/// Read FFmpeg's `-progress pipe:1` output from `child` in the background, reporting
+/// it to `live`.
+pub fn read_progress(child: &mut Child, live: SharedLive) {
+    let Some(stdout) = child.stdout.take() else {
+        return;
+    };
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Some(us) = line
+                .strip_prefix("out_time_us=")
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                && us >= 0.0
+            {
+                let mut l = live.lock().unwrap_or_else(|e| e.into_inner());
+                l.report(Progress {
+                    preparing: false,
+                    done_secs: Some(us / 1e6),
+                });
+            }
+        }
+    });
 }
 
 impl JobSpec {
@@ -110,7 +191,12 @@ impl Job {
 
     /// Run the job on this machine. Returns warnings about the result (fonts that were
     /// replaced).
-    pub fn run_here(&self) -> Result<Vec<String>, String> {
+    pub fn run_here(&self, live: &SharedLive) -> Result<Vec<String>, String> {
+        let report = |p: Progress| live.lock().unwrap_or_else(|e| e.into_inner()).report(p);
+        report(Progress {
+            preparing: true,
+            done_secs: None,
+        });
         // FFmpeg runs in the working directory, so relative paths (a library given
         // relative to the config file) must be made absolute.
         let absolute = |p: &Path| {
@@ -141,10 +227,25 @@ impl Job {
                 }
             }
         }
-        let args = resolve(&self.spec.args, &inputs, &absolute(&self.output));
-        let out = ffmpeg(&args, &self.work)
-            .output()
+        report(Progress::default());
+        let mut args: Vec<String> = PROGRESS_ARGS.map(String::from).to_vec();
+        args.extend(resolve(&self.spec.args, &inputs, &absolute(&self.output)));
+        let mut child = ffmpeg(&args, &self.work)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .map_err(|e| format!("can't run ffmpeg: {e}"))?;
+        read_progress(&mut child, Arc::clone(live));
+        let mut stderr = Vec::new();
+        if let Some(mut e) = child.stderr.take() {
+            let _ = e.read_to_end(&mut stderr);
+        }
+        let status = child.wait().map_err(|e| format!("can't run ffmpeg: {e}"))?;
+        let out = std::process::Output {
+            status,
+            stdout: Vec::new(),
+            stderr,
+        };
         if out.status.success() {
             Ok(crate::fonts::substitutions(
                 &String::from_utf8_lossy(&out.stderr),
@@ -321,6 +422,7 @@ mod tests {
             prepare: vec![],
             output_ext: "mp4".into(),
             label: "a.mkv: pi".into(),
+            duration: None,
         }
     }
 
@@ -392,6 +494,23 @@ mod tests {
         let mut plain: Vec<String> = ["-loglevel", "warning"].map(String::from).to_vec();
         log_font_choices(&mut plain);
         assert_eq!(plain, ["-loglevel", "warning"]);
+    }
+
+    #[test]
+    fn progress_estimates() {
+        let mut live = Live::default();
+        assert_eq!(live.estimate(Some(100.0)), (None, None));
+        let t0 = Instant::now();
+        live.first = Some((t0, 10.0));
+        live.last = Some((t0 + std::time::Duration::from_secs(10), 15.0));
+        // too early for a speed
+        assert_eq!(live.estimate(Some(100.0)), (Some(15.0), None));
+        live.last = Some((t0 + std::time::Duration::from_secs(40), 30.0));
+        // 20 s of video in 40 s: 0.5x, 70 s of video left: 140 s
+        let (percent, left) = live.estimate(Some(100.0));
+        assert_eq!(percent, Some(30.0));
+        assert!((left.unwrap() - 140.0).abs() < 0.01);
+        assert_eq!(live.estimate(None), (None, None));
     }
 
     #[test]

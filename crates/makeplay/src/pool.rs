@@ -10,7 +10,7 @@
 //! gets to its video, or finished here if the result arrives first.
 
 use crate::fonts::{Lack, needs};
-use crate::job::{Finish, Job, JobSpec};
+use crate::job::{Finish, Job, JobSpec, Progress, SharedLive};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -56,6 +56,9 @@ struct Entry {
     owned: bool,
     /// What a machine needs to run it.
     needs: Vec<Lack>,
+    /// Since when it's been running, and how far it's got.
+    started: Option<Instant>,
+    live: SharedLive,
 }
 
 impl Entry {
@@ -67,7 +70,15 @@ impl Entry {
             here_only: false,
             failed: Vec::new(),
             owned,
+            started: None,
+            live: SharedLive::default(),
         }
+    }
+
+    /// It starts running now, from the beginning.
+    fn start(&mut self) {
+        self.started = Some(Instant::now());
+        self.live = SharedLive::default();
     }
 }
 
@@ -121,6 +132,33 @@ impl Inner {
             _ => false,
         })
     }
+}
+
+/// What the coordinator is doing, for `makeplay status`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Status {
+    pub workers: Vec<WorkerStatus>,
+    pub running: Vec<JobStatus>,
+    /// Labels of jobs waiting for a worker, oldest first.
+    pub waiting: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkerStatus {
+    pub name: String,
+    pub problems: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JobStatus {
+    pub label: String,
+    /// The worker, or `None` for the coordinator itself.
+    pub on: Option<String>,
+    pub preparing: bool,
+    pub uploading: bool,
+    pub elapsed_secs: u64,
+    pub percent: Option<f64>,
+    pub left_secs: Option<f64>,
 }
 
 /// A job offered to a worker.
@@ -201,9 +239,8 @@ impl Pool {
                 };
                 inner.next_id += 1;
                 let id = inner.next_id;
-                inner.jobs.insert(
-                    id,
-                    Entry::new(
+                inner.jobs.insert(id, {
+                    let mut e = Entry::new(
                         job,
                         State::Leased {
                             lease: s.lease,
@@ -211,8 +248,10 @@ impl Pool {
                             seen: Instant::now(),
                         },
                         false,
-                    ),
-                );
+                    );
+                    e.start();
+                    e
+                });
             }
         }
         self.jobs_dir = Some(dir);
@@ -316,6 +355,50 @@ impl Pool {
         }
     }
 
+    /// Workers, running jobs and the queue, for `makeplay status`.
+    pub fn status(&self) -> Status {
+        let mut inner = self.lock();
+        self.forget_silent(&mut inner);
+        let mut workers: Vec<WorkerStatus> = inner
+            .seen
+            .keys()
+            .map(|name| WorkerStatus {
+                name: name.clone(),
+                problems: inner.problems.get(name).cloned().unwrap_or_default(),
+            })
+            .collect();
+        workers.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut status = Status {
+            workers,
+            ..Default::default()
+        };
+        for e in inner.jobs.values() {
+            let on = match &e.state {
+                State::Waiting => {
+                    status.waiting.push(e.job.spec.label.clone());
+                    continue;
+                }
+                State::Here => None,
+                State::Leased { worker, .. }
+                | State::Uploading { worker, .. }
+                | State::Done { worker }
+                | State::WorkerFailed { worker, .. } => Some(worker.clone()),
+            };
+            let live = *e.live.lock().unwrap_or_else(|e| e.into_inner());
+            let (percent, left_secs) = live.estimate(e.job.spec.duration);
+            status.running.push(JobStatus {
+                label: e.job.spec.label.clone(),
+                on,
+                preparing: live.progress.preparing,
+                uploading: matches!(e.state, State::Uploading { .. }),
+                elapsed_secs: e.started.map_or(0, |t| t.elapsed().as_secs()),
+                percent,
+                left_secs,
+            });
+        }
+        status
+    }
+
     /// Problems a worker found with itself; logged when they change.
     pub fn worker_problems(&self, worker: &str, problems: &[String]) {
         let mut inner = self.lock();
@@ -415,10 +498,11 @@ impl Pool {
             match entry.state.clone() {
                 State::Waiting if here_free && (entry.here_only || !worker_can) => {
                     entry.state = State::Here;
-                    let job = Arc::clone(&entry.job);
+                    entry.start();
+                    let (job, live) = (Arc::clone(&entry.job), Arc::clone(&entry.live));
                     inner.here_busy += 1;
                     drop(inner);
-                    let result = job.run_here();
+                    let result = job.run_here(&live);
                     let mut i = self.lock();
                     i.here_busy -= 1;
                     i.jobs.remove(&id);
@@ -513,6 +597,7 @@ impl Pool {
                     worker: worker.to_owned(),
                     seen: Instant::now(),
                 };
+                e.start();
                 self.save(lease, worker, &e.job);
                 (self.log)(&format!("{}: converting on {worker}", e.job.spec.label));
                 break Some(Offer {
@@ -540,11 +625,14 @@ impl Pool {
     }
 
     /// A worker is still working on `lease`. False if the lease is no longer theirs.
-    pub fn worker_heartbeat(&self, lease: u64) -> bool {
+    pub fn worker_heartbeat(&self, lease: u64, progress: Option<Progress>) -> bool {
         let mut inner = self.lock();
         let Some(e) = inner.by_lease(lease) else {
             return false;
         };
+        if let Some(p) = progress {
+            e.live.lock().unwrap_or_else(|e| e.into_inner()).report(p);
+        }
         let worker = match &mut e.state {
             State::Leased { seen, worker, .. } => {
                 *seen = Instant::now();
@@ -695,6 +783,7 @@ mod tests {
                 prepare: vec![],
                 output_ext: "wav".into(),
                 label: name.into(),
+                duration: None,
             },
             inputs: vec![],
             work: dir.to_path_buf(),
@@ -764,11 +853,11 @@ mod tests {
             let offer = p
                 .worker_next("pc", &[], Duration::from_secs(5))
                 .expect("a job");
-            assert!(p.worker_heartbeat(offer.lease));
+            assert!(p.worker_heartbeat(offer.lease, None));
             assert_eq!(p.worker_file(offer.lease, false, 0), None);
             upload(&p, offer.lease).unwrap();
             // the lease is used up
-            assert!(!p.worker_heartbeat(offer.lease));
+            assert!(!p.worker_heartbeat(offer.lease, None));
             assert!(upload(&p, offer.lease).is_err());
         });
         // let the worker start waiting, so the job goes to it rather than here
@@ -810,7 +899,7 @@ mod tests {
             p.worker_release(b.lease);
             std::thread::sleep(Duration::from_millis(500));
             // the silent worker comes back too late
-            assert!(!p.worker_heartbeat(a.lease));
+            assert!(!p.worker_heartbeat(a.lease, None));
             assert!(upload(&p, a.lease).is_err());
         });
         while pool.lock().idle.is_empty() {
@@ -893,7 +982,7 @@ mod tests {
 
         // after a restart: the worker carries on, its input is served
         let after = Arc::new(restart(&jobs, LEASE));
-        assert!(after.worker_heartbeat(offer.lease));
+        assert!(after.worker_heartbeat(offer.lease, None));
         assert_eq!(
             after.worker_file(offer.lease, true, 0),
             None,
@@ -942,7 +1031,7 @@ mod tests {
         assert!(after.lock().jobs.is_empty());
         assert_eq!(std::fs::read_dir(&jobs).unwrap().count(), 0);
         // the lease is used up
-        assert!(!after.worker_heartbeat(offer.lease));
+        assert!(!after.worker_heartbeat(offer.lease, None));
         let _ = std::fs::remove_dir_all(d);
     }
 
@@ -968,7 +1057,7 @@ mod tests {
                 _ => after.worker_failed(offer.lease, "x".into()),
             }
             assert!(after.lock().jobs.is_empty(), "{how}");
-            assert!(!after.worker_heartbeat(offer.lease), "{how}");
+            assert!(!after.worker_heartbeat(offer.lease, None), "{how}");
             assert_eq!(std::fs::read_dir(&jobs).unwrap().count(), 0, "{how}");
         }
         let _ = std::fs::remove_dir_all(d);

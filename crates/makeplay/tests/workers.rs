@@ -397,6 +397,7 @@ fn fonts_and_subtitles_are_read_over_http() {
             prepare: vec![],
             output_ext: "mkv".into(),
             label: "v".into(),
+            duration: None,
         },
         inputs: vec![video.clone()],
         work: work.clone(),
@@ -684,5 +685,130 @@ encode = {{ crf = 35, preset = "ultrafast" }}
             .contains("problem: Arial falls back to")
     );
     drop((bare_worker, full_worker, coordinator));
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn status_shows_progress_and_records() {
+    if !has_ffmpeg() {
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("makeplay-status-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let lib = root.join("lib");
+    std::fs::create_dir_all(&lib).unwrap();
+    ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=s=1920x1080:r=25:d=300",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        &lib.join("long.mkv").display().to_string(),
+    ]);
+    std::fs::write(lib.join("broken.mkv"), b"not a video").unwrap();
+    std::fs::write(root.join("token"), "0123456789abcdef0123\n").unwrap();
+    let port = port();
+    std::fs::write(
+        root.join("makeplay.toml"),
+        format!(
+            r#"library = "lib"
+
+[coordinator]
+listen = "0.0.0.0:{port}"
+token_file = "token"
+local_jobs = 0
+
+[profiles.small]
+output_dir = "small"
+device = {{ containers = ["mp4"], video = [{{ codec = "h264", max_level = "3.0", max_bit_depth = 8, modes = [{{ max_width = 640, max_height = 480, max_fps = 30 }}] }}], audio = [] }}
+encode = {{ crf = 30, preset = "veryslow" }}
+"#
+        ),
+    )
+    .unwrap();
+    let status = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_makeplay"))
+            .args(["-c", "makeplay.toml", "status"])
+            .args(args)
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr)
+    };
+
+    // nothing running yet
+    let out = status(&[]);
+    assert!(out.contains("library lib: 2 videos"), "{out}");
+    assert!(out.contains("to do           2"), "{out}");
+    assert!(out.contains("can't reach the coordinator"), "{out}");
+
+    let coordinator = Running::start(&["-c", "makeplay.toml", "watch"], &root);
+    let server = format!("http://127.0.0.1:{port}");
+    let worker = Running::start(
+        &[
+            "worker",
+            "--server",
+            &server,
+            "--token-file",
+            "token",
+            "--name",
+            "pc",
+        ],
+        &root,
+    );
+    // progress, then an estimate of the time left
+    let started = Instant::now();
+    let mut seen_percent = false;
+    loop {
+        let out = status(&[]);
+        seen_percent |= out.contains("%  (running");
+        if out.contains("left") {
+            eprintln!("{out}");
+            assert!(out.contains("  pc  "), "{out}");
+            assert!(out.contains("long  "), "{out}");
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(120),
+            "{out}\n{}\n{}",
+            coordinator.output(),
+            worker.output()
+        );
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    assert!(seen_percent);
+    let json: serde_json::Value = serde_json::from_str(&status(&["--json"])).unwrap();
+    let running = &json["coordinator"]["running"][0];
+    assert_eq!(running["on"], "pc");
+    assert!(running["percent"].as_f64().unwrap() > 0.0);
+
+    // The long one finishes. The broken file can't be probed, which isn't recorded (yet),
+    // so it stays to do.
+    let output = lib.join("small/long.mp4");
+    while !output.exists() {
+        assert!(
+            started.elapsed() < Duration::from_secs(180),
+            "{}",
+            worker.output()
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    let out = status(&["--todo"]);
+    assert!(
+        out.contains("up to date      1   (0 linked, 1 converted)"),
+        "{out}"
+    );
+    assert!(
+        out.contains("to do           1\n    broken.mkv: new"),
+        "{out}"
+    );
+    assert!(out.contains("  pc       idle"), "{out}");
+    drop((worker, coordinator));
     std::fs::remove_dir_all(&root).unwrap();
 }
