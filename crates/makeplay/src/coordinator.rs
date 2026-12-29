@@ -4,6 +4,7 @@
 //!
 //! - `POST /v1/next` with `{"protocol": 1, "worker": "pc"}`: waits up to 25 s for a job;
 //!   200 with an [`Offer`], or 204.
+//! - `POST /v1/bye` with the same body: the worker is stopping.
 //! - `GET /v1/leases/<lease>/inputs/<n>/<name>`: an input, with range requests (FFmpeg reads
 //!   the source this way).
 //! - `GET /v1/leases/<lease>/files/<n>`: a prepared file.
@@ -49,6 +50,14 @@ pub fn read_token(path: &Path) -> Result<String, String> {
 pub fn start(listen: &str, token: String, pool: Arc<Pool>) -> Result<(), String> {
     let server = Server::http(listen).map_err(|e| format!("can't listen on {listen}: {e}"))?;
     let token = Arc::new(token);
+    // notice workers that went away without saying so (switched off)
+    let p = Arc::clone(&pool);
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(Duration::from_secs(10));
+            p.prune();
+        }
+    });
     std::thread::spawn(move || {
         for request in server.incoming_requests() {
             let (pool, token) = (Arc::clone(&pool), Arc::clone(&token));
@@ -97,6 +106,12 @@ fn handle(mut request: Request, pool: &Pool, token: &str) {
     let method = request.method().clone();
     match (&method, parts.as_slice()) {
         (Method::Post, ["v1", "next"]) => next(request, pool),
+        (Method::Post, ["v1", "bye"]) => {
+            if let Some(hello) = hello(&mut request) {
+                pool.worker_bye(&hello.worker);
+            }
+            let _ = request.respond(status(200));
+        }
         (_, ["v1", "leases", lease, rest @ ..]) => {
             let Ok(lease) = lease.parse::<u64>() else {
                 let _ = request.respond(status(404));
@@ -142,10 +157,27 @@ fn handle(mut request: Request, pool: &Pool, token: &str) {
     }
 }
 
-fn next(mut request: Request, pool: &Pool) {
+/// Read a worker's greeting, with its name cleaned up for logs.
+fn hello(request: &mut Request) -> Option<Hello> {
     let mut body = String::new();
     let _ = request.as_reader().take(4096).read_to_string(&mut body);
-    let Ok(hello) = serde_json::from_str::<Hello>(&body) else {
+    let mut hello = serde_json::from_str::<Hello>(&body).ok()?;
+    let name: String = hello
+        .worker
+        .chars()
+        .filter(|c| c.is_alphanumeric() || "-_.".contains(*c))
+        .take(64)
+        .collect();
+    hello.worker = if name.is_empty() {
+        "worker".into()
+    } else {
+        name
+    };
+    Some(hello)
+}
+
+fn next(mut request: Request, pool: &Pool) {
+    let Some(hello) = hello(&mut request) else {
         let _ = request.respond(status(400));
         return;
     };
@@ -157,18 +189,7 @@ fn next(mut request: Request, pool: &Pool) {
         let _ = request.respond(Response::from_string(message).with_status_code(409));
         return;
     }
-    let worker: String = hello
-        .worker
-        .chars()
-        .filter(|c| c.is_alphanumeric() || "-_.".contains(*c))
-        .take(64)
-        .collect();
-    let worker = if worker.is_empty() {
-        "worker".into()
-    } else {
-        worker
-    };
-    match pool.worker_next(&worker, POLL) {
+    match pool.worker_next(&hello.worker, POLL) {
         None => {
             let _ = request.respond(status(204));
         }

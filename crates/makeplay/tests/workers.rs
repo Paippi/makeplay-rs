@@ -290,6 +290,21 @@ encode = {{ crf = 35, preset = "ultrafast", container = "mkv" }}
         bad.output()
     );
 
+    // connections are logged, and a stopped worker says goodbye
+    assert!(coordinator.output().contains("worker pc connected"));
+    let mut worker = worker;
+    let pid = worker.child.id().to_string();
+    Command::new("kill").args(["-TERM", &pid]).status().unwrap();
+    assert!(worker.child.wait().unwrap().success());
+    let started = Instant::now();
+    while !coordinator.output().contains("worker pc disconnected") {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{}",
+            coordinator.output()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
     drop((worker, coordinator));
     std::fs::remove_dir_all(&root).unwrap();
 }

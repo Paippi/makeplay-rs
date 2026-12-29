@@ -116,8 +116,46 @@ impl Pool {
     /// workers. At least 1, so videos are still looked at (and wait for a worker).
     pub fn capacity(&self) -> usize {
         let mut inner = self.lock();
-        inner.seen.retain(|_, t| t.elapsed() < SEEN);
+        self.forget_silent(&mut inner);
         (self.here + inner.seen.len()).max(1)
+    }
+
+    /// Forget workers that haven't been heard from in a while, logging it.
+    pub fn prune(&self) {
+        let mut inner = self.lock();
+        self.forget_silent(&mut inner);
+    }
+
+    fn forget_silent(&self, inner: &mut Inner) {
+        let log = &self.log;
+        inner.seen.retain(|worker, t| {
+            let alive = t.elapsed() < SEEN;
+            if !alive {
+                log(&format!("worker {worker} disconnected (no contact)"));
+            }
+            alive
+        });
+    }
+
+    /// Note contact from `worker`, logging it when it's new.
+    fn saw(&self, inner: &mut Inner, worker: &str) {
+        let known = inner
+            .seen
+            .insert(worker.to_owned(), Instant::now())
+            .is_some_and(|t| t.elapsed() < SEEN);
+        if !known {
+            (self.log)(&format!("worker {worker} connected"));
+        }
+    }
+
+    /// A worker says it's stopping.
+    pub fn worker_bye(&self, worker: &str) {
+        let mut inner = self.lock();
+        if inner.seen.remove(worker).is_some() {
+            (self.log)(&format!("worker {worker} disconnected"));
+        }
+        // its waiting request, if any, ends without a job
+        self.cond.notify_all();
     }
 
     /// Run `job` on a free slot, waiting for one. Returns the worker that did it, or
@@ -191,11 +229,15 @@ impl Pool {
     pub fn worker_next(&self, worker: &str, wait: Duration) -> Option<Offer> {
         let deadline = Instant::now() + wait;
         let mut inner = self.lock();
-        inner.seen.insert(worker.to_owned(), Instant::now());
+        self.saw(&mut inner, worker);
         inner.idle_workers += 1;
         // jobs waiting for this machine may now go to the worker instead
         self.cond.notify_all();
         let offer = loop {
+            // it said goodbye while this request was still waiting
+            if !inner.seen.contains_key(worker) {
+                break None;
+            }
             let lease = inner.id();
             let found = inner
                 .jobs
@@ -224,7 +266,9 @@ impl Pool {
                 .0;
         };
         inner.idle_workers -= 1;
-        inner.seen.insert(worker.to_owned(), Instant::now());
+        if let Some(t) = inner.seen.get_mut(worker) {
+            *t = Instant::now();
+        }
         offer
     }
 
@@ -242,7 +286,7 @@ impl Pool {
             State::Uploading { worker, .. } => worker.clone(),
             _ => unreachable!("by_lease"),
         };
-        inner.seen.insert(worker, Instant::now());
+        self.saw(&mut inner, &worker);
         true
     }
 
@@ -367,6 +411,39 @@ mod tests {
         pool.worker_upload(lease, |p| {
             std::fs::write(p, b"done").map_err(|e| e.to_string())
         })
+    }
+
+    #[test]
+    fn connections_are_logged() {
+        let log = Arc::new(Mutex::new(Vec::<String>::new()));
+        let l = Arc::clone(&log);
+        let pool = Pool::new(1, move |m| l.lock().unwrap().push(m.to_owned()));
+        let short = Duration::from_millis(10);
+        assert!(pool.worker_next("pc", short).is_none());
+        assert!(pool.worker_next("pc", short).is_none());
+        // a goodbye ends a waiting request, which doesn't reconnect the worker
+        let pool = Arc::new(pool);
+        let p = Arc::clone(&pool);
+        let waiting = std::thread::spawn(move || p.worker_next("pc", Duration::from_secs(5)));
+        while pool.lock().idle_workers == 0 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        pool.worker_bye("pc");
+        assert!(waiting.join().unwrap().is_none());
+        pool.worker_bye("pc");
+        assert!(pool.worker_next("pc", short).is_none());
+        // silent for too long
+        *pool.lock().seen.get_mut("pc").unwrap() -= SEEN;
+        pool.prune();
+        assert_eq!(
+            *log.lock().unwrap(),
+            [
+                "worker pc connected",
+                "worker pc disconnected",
+                "worker pc connected",
+                "worker pc disconnected (no contact)",
+            ]
+        );
     }
 
     #[test]
