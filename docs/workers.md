@@ -90,8 +90,8 @@ livingroom -> /srv/data/devices/rp3
   failed          3   (makeplay status --failed)
 
 workers
-  paipserver  Fire Force - S01E03 - The Rookie Fire Soldier Games    11%  ~3h 5m left
   pc          Fire Force - S01E04 - The Hero and the Princess        43%  ~12m 0s left
+  server      Fire Force - S01E03 - The Rookie Fire Soldier Games    11%  ~3h 5m left
   waiting: 6   next: Fire Force - S01E05 …, …
 ```
 

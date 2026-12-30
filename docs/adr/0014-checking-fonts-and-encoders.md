@@ -32,7 +32,7 @@ choice is compared with the request: the chosen file's families (fc-scan, or the
 extracted attached fonts for fonts loaded from memory) must include the requested
 family or a metric-compatible stand-in. Substitutions and characters no font has are
 logged by the coordinator, with the machine that converted:
-`Fire Force S01E03.mkv: livingroom: on putkiboxi: "New Press" was drawn with DejaVu Sans`.
+`Fire Force S01E03.mkv: livingroom: on pc: "New Press" was drawn with DejaVu Sans`.
 Only warnings and errors from the log are used for failure messages.
 
 The output is kept either way: a substitution is often harmless (a font that only

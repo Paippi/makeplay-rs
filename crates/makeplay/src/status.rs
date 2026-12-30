@@ -312,7 +312,10 @@ mod tests {
         assert_eq!(local_address("[::]:8740"), "[::1]:8740");
         assert_eq!(local_address("192.168.0.9:8740"), "192.168.0.9:8740");
         assert_eq!(local_address("[fd00::9]:8740"), "[fd00::9]:8740");
-        assert_eq!(local_address("paipserver:8740"), "paipserver:8740");
+        assert_eq!(
+            local_address("server.example.org:8740"),
+            "server.example.org:8740"
+        );
     }
 
     #[test]
