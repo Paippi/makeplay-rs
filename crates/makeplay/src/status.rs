@@ -89,20 +89,13 @@ fn ask(config: &Config) -> Option<Result<Status, String>> {
     let c = config.coordinator.as_ref()?;
     Some((|| {
         let token = read_token(&c.token_file)?;
-        let (host, port) = c
-            .listen
-            .rsplit_once(':')
-            .ok_or_else(|| format!("bad listen address {:?}", c.listen))?;
-        let host = match host {
-            "0.0.0.0" | "[::]" | "" => "127.0.0.1",
-            h => h,
-        };
+        let address = local_address(&c.listen);
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(5)))
             .build()
             .into();
         agent
-            .get(format!("http://{host}:{port}/v1/status"))
+            .get(format!("http://{address}/v1/status"))
             .header("Authorization", format!("Bearer {token}"))
             .call()
             .map_err(|e| format!("can't reach the coordinator ({e}); is makeplay watch running?"))?
@@ -110,6 +103,24 @@ fn ask(config: &Config) -> Option<Result<Status, String>> {
             .read_json::<Status>()
             .map_err(|e| format!("bad answer from the coordinator: {e}"))
     })())
+}
+
+/// Where to reach a coordinator listening on `listen` from the same machine: an
+/// unspecified address (all interfaces) becomes the loopback address of the same family.
+/// Host names are used as they are.
+fn local_address(listen: &str) -> String {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+    match listen.parse::<SocketAddr>() {
+        Ok(mut a) if a.ip().is_unspecified() => {
+            a.set_ip(match a.ip() {
+                IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+                IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+            });
+            a.to_string()
+        }
+        Ok(a) => a.to_string(),
+        Err(_) => listen.to_owned(),
+    }
 }
 
 /// `tv/Show/Season 1/Show - S01E04 - Title.mkv: profile` -> `Show - S01E04 - Title`
@@ -294,6 +305,15 @@ pub fn render(s: &Summary, failed: bool, todo: bool) -> String {
 mod tests {
     use super::*;
     use crate::pool::WorkerStatus;
+
+    #[test]
+    fn local_addresses() {
+        assert_eq!(local_address("0.0.0.0:8740"), "127.0.0.1:8740");
+        assert_eq!(local_address("[::]:8740"), "[::1]:8740");
+        assert_eq!(local_address("192.168.0.9:8740"), "192.168.0.9:8740");
+        assert_eq!(local_address("[fd00::9]:8740"), "[fd00::9]:8740");
+        assert_eq!(local_address("paipserver:8740"), "paipserver:8740");
+    }
 
     #[test]
     fn labels_are_shortened() {
