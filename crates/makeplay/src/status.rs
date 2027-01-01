@@ -9,8 +9,8 @@ use crate::history::{
 use crate::library;
 use crate::pool::{JobStatus, Status};
 use crate::report::duration;
-use crate::run::SourceId;
 use crate::run::{Record, record};
+use crate::run::{SourceId, output_unaffected};
 use makeplay_plan::Decision;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -99,6 +99,12 @@ fn lookups(config: &Config, todo: &[(String, String)]) -> BTreeMap<String, Cache
         let duration = v.probe.format.duration.unwrap_or(0.0);
         for a in &v.profiles {
             let (convert, kind) = match &a.decision {
+                // only unused subtitle files changed: makeplay will just update its record
+                Ok(Decision::Convert(plan))
+                    if output_unaffected(config, a.profile, &path, plan) =>
+                {
+                    (false, None)
+                }
                 Ok(Decision::Convert(plan)) => (true, Kind::of(&v, plan)),
                 _ => (false, None),
             };

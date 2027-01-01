@@ -53,3 +53,14 @@ simple, so it's safe inside FFmpeg filter graphs.
   state (ADR-0002's deduplication key) will cover that.
 - Outputs of videos removed from the library are left in place for now.
 - Linux and other Unix systems only, as hard links and inodes are used directly.
+
+## Addendum (2027-01-01): subtitle files the output doesn't use
+
+A changed subtitle file makes the video count as changed, and outputs with burned-in
+subtitles used to be converted again in full, hours on a slow machine, even when the new
+file (another language, say) isn't used. Now, when only subtitle files changed and the plan
+is the one the output was made with, the output is kept and only the record is updated if
+the output uses no subtitle file, or only one that didn't change. For outputs without
+burned-in subtitles, that holds only when files were added: a removed or edited file may
+have been the output's soft track, so it's remuxed to be sure. `makeplay status` doesn't
+count such videos as work left.

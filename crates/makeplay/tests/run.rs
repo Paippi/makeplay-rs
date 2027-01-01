@@ -3,7 +3,7 @@
 
 use canplay::Probe;
 use makeplay::config::Config;
-use makeplay::run::{Outcome, RunOptions, run_video};
+use makeplay::run::{Outcome, Record, RunOptions, record, run_video};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -291,7 +291,18 @@ fn subtitle_changes_reuse_the_conversion() {
     assert_eq!(video_hash(&out), encoded);
     assert_eq!(run(), Outcome::UpToDate);
 
-    // the history has the conversion and the three subtitle updates
+    // a file in a language the profile doesn't use: nothing to do
+    let unused = root.join("big.de.srt");
+    std::fs::write(&unused, "1\n00:00:00,000 --> 00:00:01,000\nHallo\n").unwrap();
+    assert_eq!(run(), Outcome::UpToDate);
+    // removing one: it might have been in the output, so the output is remuxed to be sure
+    // (only added files are certainly unused when subtitles aren't burned in)
+    std::fs::remove_file(&unused).unwrap();
+    assert!(matches!(run(), Outcome::SubtitlesUpdated { .. }));
+    assert_eq!(video_hash(&out), encoded);
+    assert_eq!(run(), Outcome::UpToDate);
+
+    // the history has the conversion and the four subtitle updates
     let history = makeplay::history::load(&config.history);
     let tasks: Vec<_> = history.iter().map(|e| e.task).collect();
     use makeplay::history::Task;
@@ -299,6 +310,7 @@ fn subtitle_changes_reuse_the_conversion() {
         tasks,
         [
             Task::Convert,
+            Task::Subtitles,
             Task::Subtitles,
             Task::Subtitles,
             Task::Subtitles
@@ -714,5 +726,59 @@ fn styled_subtitles_keep_or_burn() {
         Outcome::Converted { .. }
     ));
     assert!(codecs("out/plain.mp4").contains(&"mov_text".to_string()));
+
+    // A new subtitle file in another language doesn't touch the burned output: it's
+    // burned from the embedded track. The record catches up without converting again.
+    let out = root.join("out/styled.mp4");
+    let before = std::fs::metadata(&out).unwrap().modified().unwrap();
+    std::fs::write(
+        root.join("styled.fi.srt"),
+        "1\n00:00:00,000 --> 00:00:01,000\nHei\n",
+    )
+    .unwrap();
+    let styled = root.join("styled.mkv");
+    let profile = &burning.profiles[0];
+    assert_eq!(record(&burning, profile, &styled), Record::Todo("changed"));
+    // status doesn't count it as work left
+    let summary = makeplay::status::summarize(&burning).unwrap();
+    assert_eq!(summary.profiles[0].todo.len(), 1);
+    assert_eq!(summary.estimate.to_convert, 0);
+    assert_eq!(run(&burning, "styled.mkv"), Outcome::UpToDate);
+    assert_eq!(std::fs::metadata(&out).unwrap().modified().unwrap(), before);
+    assert_eq!(record(&burning, profile, &styled), Record::Converted);
+    assert_eq!(run(&burning, "styled.mkv"), Outcome::UpToDate);
+
+    // burning a subtitle file: a change to that file means converting again
+    let burn_all = Config::parse(
+        &device.replace(
+            "subtitles = { languages = [\"en\"] }",
+            "subtitles = { languages = [\"en\"], burn = true }",
+        ),
+        &root,
+    )
+    .unwrap();
+    ffmpeg(&format!(
+        "{big} -map 0 -map 1 -c:v libx264 -pix_fmt yuv420p -c:a aac {}",
+        root.join("side.mkv").display()
+    ));
+    let side_srt = root.join("side.en.srt");
+    std::fs::write(&side_srt, "1\n00:00:00,000 --> 00:00:01,000\nOne\n").unwrap();
+    assert!(matches!(
+        run(&burn_all, "side.mkv"),
+        Outcome::Converted { .. }
+    ));
+    // another language's file: unused, nothing to do
+    std::fs::write(
+        root.join("side.fi.srt"),
+        "1\n00:00:00,000 --> 00:00:01,000\nYksi\n",
+    )
+    .unwrap();
+    assert_eq!(run(&burn_all, "side.mkv"), Outcome::UpToDate);
+    // the burned file itself
+    std::fs::write(&side_srt, "1\n00:00:00,000 --> 00:00:01,000\nTwo\n").unwrap();
+    assert!(matches!(
+        run(&burn_all, "side.mkv"),
+        Outcome::Converted { .. }
+    ));
     std::fs::remove_dir_all(&root).unwrap();
 }
