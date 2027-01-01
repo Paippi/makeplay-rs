@@ -13,6 +13,13 @@ pub fn is_video(path: &Path) -> bool {
         .is_some_and(|e| VIDEO_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
 }
 
+/// Subtitle files makeplay can use next to a video (canplay's sidecar formats).
+pub fn is_subtitle(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| ["srt", "ass", "ssa", "vtt"].contains(&e.to_ascii_lowercase().as_str()))
+}
+
 /// All videos under `library`, sorted, skipping hidden files and folders and the `exclude`d
 /// folders (the profiles' output directories). Symlinked folders aren't followed.
 pub fn scan(library: &Path, exclude: &[PathBuf]) -> std::io::Result<Vec<PathBuf>> {

@@ -99,6 +99,12 @@ encode = {{ crf = 35, preset = "ultrafast" }}
     std::fs::write(lib.join("notes.txt"), "").unwrap();
     let (ok, log) = makeplay(&root, &["prioritize", "notes.txt"]);
     assert!(!ok && log.contains("no videos given"), "{log}");
+    std::fs::write(lib.join("show/gone.en.srt"), "").unwrap();
+    let (ok, log) = makeplay(&root, &["prioritize", "show/gone.en.srt"]);
+    assert!(
+        !ok && log.contains("no video for this subtitle file"),
+        "{log}"
+    );
 
     let mut watch = Command::new(env!("CARGO_BIN_EXE_makeplay"))
         .args(["-c", "makeplay.toml", "watch", "--settle", "1"])

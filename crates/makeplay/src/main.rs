@@ -391,7 +391,12 @@ fn prioritize(config: &Config, paths: Vec<PathBuf>) -> ExitCode {
             Some(p) => {
                 let videos = makeplay::watch::affected(config, p);
                 if videos.is_empty() {
-                    eprintln!("skipping {}: not a video", p.display());
+                    let why = if library::is_subtitle(p) {
+                        "no video for this subtitle file"
+                    } else {
+                        "not a video"
+                    };
+                    eprintln!("skipping {}: {why}", p.display());
                 }
                 for v in videos {
                     if !found.contains(&v) {
