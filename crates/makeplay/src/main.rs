@@ -11,6 +11,7 @@ use makeplay::watch::{WatchOptions, remove_partials, state_dir, watch};
 use makeplay::worker::WorkerOptions;
 use makeplay::{library, prune, report};
 use makeplay_plan::Decision;
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -376,6 +377,10 @@ fn dispatch(
     priorities: &Priorities,
 ) {
     let running = AtomicUsize::new(0);
+    // Videos with a run going, and those queued again meanwhile: a video never has two
+    // runs at once (they'd make two jobs for one output); it's looked at again after.
+    let active: Mutex<(HashSet<PathBuf>, HashSet<PathBuf>)> = Mutex::default();
+    let lock = || active.lock().unwrap_or_else(|e| e.into_inner());
     std::thread::scope(|scope| {
         loop {
             // A video whose job a worker carries on from before a restart goes first,
@@ -391,9 +396,10 @@ fn dispatch(
             let taken = if carried.is_empty() {
                 None
             } else {
+                let busy = lock().0.clone();
                 queue.take_first(|p| {
                     let prefix = format!("{}: ", rel(p));
-                    carried.iter().any(|l| l.starts_with(&prefix))
+                    !busy.contains(p) && carried.iter().any(|l| l.starts_with(&prefix))
                 })
             };
             let next = match taken {
@@ -407,8 +413,16 @@ fn dispatch(
             let Some((file, i, n)) = next else {
                 continue;
             };
+            {
+                let mut a = lock();
+                if a.0.contains(&file) {
+                    a.1.insert(file);
+                    continue;
+                }
+                a.0.insert(file.clone());
+            }
             running.fetch_add(1, Ordering::SeqCst);
-            let running = &running;
+            let (running, active) = (&running, &active);
             let prefix = if n > 1 {
                 format!("[{i}/{n}] ")
             } else {
@@ -419,6 +433,14 @@ fn dispatch(
                 // done (or failed): only now is a priority used up, not when a worker
                 // got the job, as workers can stop
                 priorities.finished(&file);
+                let again = {
+                    let mut a = active.lock().unwrap_or_else(|e| e.into_inner());
+                    a.0.remove(&file);
+                    a.1.remove(&file)
+                };
+                if again {
+                    queue.push_front([file]);
+                }
                 running.fetch_sub(1, Ordering::SeqCst);
             });
         }
