@@ -87,6 +87,30 @@ encode = {{ crf = 35, preset = "ultrafast" }}
     let (ok, log) = makeplay(&root, &["run"]);
     assert!(ok && log.contains("2 linked or converted"), "{log}");
 
+    // paths relative to where you are (here the show's folder), as with a shell glob
+    let out_of = |dir: &Path, args: &[&str]| {
+        let o = Command::new(env!("CARGO_BIN_EXE_makeplay"))
+            .args(["-c"])
+            .arg(root.join("makeplay.toml"))
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        (
+            o.status.success(),
+            String::from_utf8_lossy(&o.stdout).into_owned() + &String::from_utf8_lossy(&o.stderr),
+        )
+    };
+    let (ok, log) = out_of(&lib.join("show"), &["plan", "a.mkv"]);
+    assert!(
+        ok && log.contains(&format!("{}", out.join("show/a.mp4").display())),
+        "{log}"
+    );
+    let (ok, log) = out_of(&lib, &["plan", "show"]);
+    assert!(ok && log.contains("2 videos"), "a folder: {log}");
+    let (ok, log) = out_of(&root, &["plan", "makeplay.toml"]);
+    assert!(!ok && log.contains("isn't in the library"), "{log}");
+
     // z's output deleted (watched, not yet redone) and a new video b: z comes first
     std::fs::remove_file(out.join("show/z.mp4")).unwrap();
     ffmpeg(&lib.join("show/b.mkv"));

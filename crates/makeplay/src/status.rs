@@ -12,7 +12,7 @@ use crate::pool::{JobStatus, Status};
 use crate::priority::Priorities;
 use crate::report::duration;
 use crate::run::{Record, record};
-use crate::run::{SourceId, output_unaffected};
+use crate::run::{SourceId, output_unaffected, video_unchanged};
 use crate::watch::state_dir;
 use makeplay_plan::Decision;
 use serde::{Deserialize, Serialize};
@@ -77,7 +77,8 @@ struct Cached {
     /// Needs converting (not just linking).
     convert: bool,
     kind: Option<Kind>,
-    /// Changed, but only in subtitle files its output doesn't use: it keeps its output.
+    /// Changed only in subtitle files its output doesn't use (a conversion), or only in
+    /// subtitle files (a link, which is redone in a moment): it keeps its output.
     /// `None` in caches from before this was kept (probed again).
     #[serde(default)]
     keeps_output: Option<bool>,
@@ -116,7 +117,9 @@ fn lookups(config: &Config, todo: &[(String, String)]) -> BTreeMap<String, Cache
                     (false, None, true)
                 }
                 Ok(Decision::Convert(plan)) => (true, Kind::of(&v, plan), false),
-                _ => (false, None, false),
+                // a link: only its subtitle files next to it are redone
+                Ok(Decision::Link) => (false, None, video_unchanged(config, a.profile, &path)),
+                Err(_) => (false, None, false),
             };
             cache.insert(
                 key(&a.profile.name, video),

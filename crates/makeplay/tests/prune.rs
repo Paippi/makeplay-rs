@@ -88,6 +88,21 @@ subtitles = { languages = ["en"] }
         assert!(f.exists(), "{}", f.display());
     }
 
+    // a subtitle file in another language next to a linked video: nothing to convert
+    std::fs::write(
+        lib.join("plays.fi.srt"),
+        "1\n00:00:00,000 --> 00:00:01,000\nMoi\n",
+    )
+    .unwrap();
+    let log = makeplay(&root, &["status", "--todo"]);
+    assert!(
+        log.contains("plays.mp4: changed (subtitle files only, keeps its output)"),
+        "{log}"
+    );
+    makeplay(&root, &["run"]);
+    std::fs::remove_file(lib.join("plays.fi.srt")).unwrap();
+    makeplay(&root, &["run"]);
+
     // makeplay prune: a deleted video
     std::fs::remove_file(lib.join("old.mp4")).unwrap();
     let log = makeplay(&root, &["prune", "--dry-run"]);
