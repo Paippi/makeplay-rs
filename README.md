@@ -79,6 +79,12 @@ makeplay checks this when it starts (`problem on this machine: Arial falls back 
 and after each conversion that burns in subtitles it logs fonts that were replaced, e.g.
 `"New Press" was drawn with DejaVu Sans`.
 
+Releases sometimes forget to attach a font their subtitles use. makeplay keeps every
+attached font it sees in a store next to its configuration, and gives a burning job the
+fonts its release lacks from the other episodes of the show. Fonts still missing are
+listed by `makeplay status --warnings`; put the font into `fonts/` next to the
+configuration and makeplay converts those episodes again by itself.
+
 ## Videos that are gone
 
 When a video is deleted, or replaced with a better version under a new name (as Sonarr

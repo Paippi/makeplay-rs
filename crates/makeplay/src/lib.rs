@@ -10,6 +10,7 @@ pub mod config;
 pub mod coordinator;
 pub mod embed;
 pub mod fonts;
+pub mod fontstore;
 pub mod history;
 pub mod job;
 pub mod library;

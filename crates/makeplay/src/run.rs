@@ -13,6 +13,7 @@
 use crate::analyze::{Analysis, VideoAnalysis, analyze};
 use crate::config::{Config, Profile};
 use crate::embed;
+use crate::fontstore::{self, FontStore};
 use crate::history;
 use crate::job::{Finish, Job, JobSpec, Step, last_lines, log_font_choices};
 use crate::library;
@@ -47,6 +48,8 @@ pub enum Outcome {
         elapsed: Duration,
         /// The worker that converted it, or `None` for this machine.
         by: Option<String>,
+        /// Font families the subtitles asked for that couldn't be found.
+        missing_fonts: Vec<String>,
     },
     /// The sidecar was put into the original video (and deleted), and the output linked.
     Embedded {
@@ -124,6 +127,10 @@ pub(crate) struct State {
     /// A subtitle file linked next to the output.
     #[serde(default)]
     pub(crate) subtitles: Option<PathBuf>,
+    /// Font families the burned subtitles asked for but that couldn't be found
+    /// (ADR-0016). The video is converted again once one of them can be.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) missing_fonts: Vec<String>,
 }
 
 fn state_path(config: &Config, profile: &Profile, video: &Path) -> PathBuf {
@@ -180,6 +187,17 @@ fn run<'a>(
         }
     };
     let id = SourceId::of(video).map_err(|e| format!("can't read {}: {e}", video.display()))?;
+    // Outputs whose missing fonts can be found now are converted again (ADR-0016).
+    let mut store: Option<FontStore> = None;
+    let mut fonts_arrived = |state: &State| {
+        !state.missing_fonts.is_empty() && {
+            let st = store.get_or_insert_with(|| font_store(config));
+            state
+                .missing_fonts
+                .iter()
+                .any(|f| fontstore::available(video, f, st))
+        }
+    };
 
     // Skip the probe entirely when every profile is up to date.
     let mut outcomes: Vec<(&str, Option<Outcome>)> = config
@@ -191,12 +209,16 @@ fn run<'a>(
                 Some(State { error: Some(e), .. }) if !opts.retry_failed => {
                     Some(Outcome::FailedBefore(e))
                 }
-                Some(State {
-                    error: None,
-                    output: Some(o),
-                    subtitles,
-                    ..
-                }) if o.exists() && subtitles.as_deref().is_none_or(Path::exists) => {
+                Some(
+                    st @ State {
+                        error: None,
+                        output: Some(_),
+                        ..
+                    },
+                ) if st.output.as_deref().is_some_and(Path::exists)
+                    && st.subtitles.as_deref().is_none_or(Path::exists)
+                    && !fonts_arrived(&st) =>
+                {
                     Some(Outcome::UpToDate)
                 }
                 _ => None,
@@ -255,13 +277,22 @@ fn run<'a>(
             _ => None,
         };
         let burns = matches!(&a.decision, Ok(Decision::Convert(plan)) if plan.burns_subtitles());
-        let unaffected = match (&previous, &a.decision) {
-            (Some(p), Ok(Decision::Convert(plan))) => unaffected_output(p, &id, &a.output, plan),
-            _ => false,
-        };
-        let subtitles_only = previous
+        let arrived = previous.as_ref().is_some_and(&mut fonts_arrived);
+        let previous_missing = previous
             .as_ref()
-            .is_some_and(|p| subtitles_only_change(p, &id, &a.output, plan_key.as_deref(), burns));
+            .map(|p| p.missing_fonts.clone())
+            .unwrap_or_default();
+        let unaffected = !arrived
+            && match (&previous, &a.decision) {
+                (Some(p), Ok(Decision::Convert(plan))) => {
+                    unaffected_output(p, &id, &a.output, plan)
+                }
+                _ => false,
+            };
+        let subtitles_only = !arrived
+            && previous.as_ref().is_some_and(|p| {
+                subtitles_only_change(p, &id, &a.output, plan_key.as_deref(), burns)
+            });
         let old_subtitles = previous.as_ref().and_then(|s| s.subtitles.clone());
         if let Some(old) = previous.and_then(|s| s.output) {
             // A previous output under another name (e.g. .mkv, now .mp4) would be stale.
@@ -318,6 +349,7 @@ fn run<'a>(
                     error: None,
                     plan_key: plan_key.clone(),
                     subtitles: None,
+                    missing_fonts: Vec::new(),
                 };
                 // what the history records when it's done (ADR-0015)
                 let template = history::Entry {
@@ -336,7 +368,13 @@ fn run<'a>(
                     state: serde_json::to_string_pretty(&done).expect("state serializes"),
                     history: Some((config.history.clone(), template.clone())),
                 };
-                convert(&analysis, plan, &a.output, label, finish, pool).map(|done| {
+                // fonts the release forgot but its siblings have (ADR-0016)
+                let extra_fonts = if plan.burns_subtitles() {
+                    font_store(config).extra_fonts(video)
+                } else {
+                    Vec::new()
+                };
+                convert(&analysis, plan, &a.output, label, finish, extra_fonts, pool).map(|done| {
                     let entry = history::Entry {
                         finished: history::now(),
                         worker: done.by.clone().unwrap_or_else(|| history::HERE.into()),
@@ -346,11 +384,18 @@ fn run<'a>(
                     if let Err(e) = history::append(&config.history, &entry) {
                         eprintln!("{e}");
                     }
-                    let by = done.by;
+                    let mut missing_fonts: Vec<String> = done
+                        .warnings
+                        .iter()
+                        .filter_map(|w| crate::fonts::missing_family(w))
+                        .collect();
+                    missing_fonts.sort();
+                    missing_fonts.dedup();
                     Outcome::Converted {
                         output: a.output.clone(),
                         elapsed: started.elapsed(),
-                        by,
+                        by: done.by,
+                        missing_fonts,
                     }
                 })
             }
@@ -364,6 +409,12 @@ fn run<'a>(
         if let Some(old) = old_subtitles.filter(|o| Some(o) != subtitles.as_ref()) {
             let _ = std::fs::remove_file(old);
         }
+        let missing_fonts = match &result {
+            Ok(Outcome::Converted { missing_fonts, .. }) => missing_fonts.clone(),
+            // kept as it was: the output didn't change
+            Ok(Outcome::UpToDate) => previous_missing,
+            _ => Vec::new(),
+        };
         let (state, done) = match result {
             Ok(o) => (
                 State {
@@ -372,6 +423,7 @@ fn run<'a>(
                     error: None,
                     plan_key,
                     subtitles,
+                    missing_fonts,
                 },
                 o,
             ),
@@ -382,6 +434,7 @@ fn run<'a>(
                     error: Some(e.clone()),
                     plan_key: None,
                     subtitles: None,
+                    missing_fonts: Vec::new(),
                 },
                 Outcome::Failed(e),
             ),
@@ -402,6 +455,8 @@ pub enum Record {
     /// The output is a link to the video (or the video itself).
     Linked,
     Converted,
+    /// Converted, but with fonts missing from its burned subtitles (these families).
+    MissingFonts(Vec<String>),
     /// To be done: new, changed since, or its output is missing.
     Todo(&'static str),
     /// Failed, and the video hasn't changed since.
@@ -428,6 +483,8 @@ pub fn record(config: &Config, profile: &Profile, video: &Path) -> Record {
         Some(o) if output_ok => {
             if same_file(video, &o) {
                 Record::Linked
+            } else if !state.missing_fonts.is_empty() {
+                Record::MissingFonts(state.missing_fonts)
             } else {
                 Record::Converted
             }
@@ -509,6 +566,7 @@ pub fn adopt_video<'a>(
                 error: None,
                 plan_key: None,
                 subtitles,
+                missing_fonts: Vec::new(),
             };
             save_state(&state_file, &state)
                 .map_err(|e| format!("can't save state {}: {e}", state_file.display()))
@@ -723,6 +781,12 @@ fn link(source: &Path, output: &Path) -> Result<(), String> {
     result
 }
 
+/// The font store, next to the configuration.
+fn font_store(config: &Config) -> FontStore {
+    let dir = config.history.parent().unwrap_or(Path::new("."));
+    FontStore::open(dir, &config.library)
+}
+
 /// `video`'s path in the library, for messages.
 fn library_path(config: &Config, video: &Path) -> String {
     video
@@ -740,6 +804,7 @@ fn convert(
     output: &Path,
     label: String,
     finish: Finish,
+    extra_fonts: Vec<PathBuf>,
     pool: &Pool,
 ) -> Result<Converted, String> {
     let dir = output.parent().unwrap_or(Path::new("."));
@@ -750,7 +815,24 @@ fn convert(
     // in its working directory by its own steps, so it runs the same here and on a
     // worker (ADR-0012).
     let mut inputs = vec![v.video.clone()];
-    let (steps, placeholders) = prepare(v, plan, &mut inputs);
+    let (steps, mut placeholders) = prepare(v, plan, &mut inputs);
+    // Extra fonts go into the fonts folder as files of the job, which a worker downloads.
+    let mut files = Vec::new();
+    for (i, font) in extra_fonts.iter().enumerate() {
+        let name = font
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| format!("{i}.ttf"));
+        let rel = format!("fonts/store-{i}-{name}");
+        let to = work.0.join(&rel);
+        let _ = std::fs::create_dir_all(work.0.join("fonts"));
+        if std::fs::copy(font, &to).is_ok() {
+            files.push(rel);
+        }
+    }
+    if !files.is_empty() && placeholders.burn_file.is_some() {
+        placeholders.fonts_dir = Some("fonts".into());
+    }
     let args = ffmpeg_args(
         plan,
         Path::new("@input0"),
@@ -777,7 +859,7 @@ fn convert(
                     .into_owned()
             })
             .collect(),
-        files: Vec::new(),
+        files,
         prepare: steps,
         output_ext: plan.container.extension().to_owned(),
         label,

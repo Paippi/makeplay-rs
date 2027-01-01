@@ -59,6 +59,8 @@ struct Entry {
     /// Since when it's been running, and how far it's got.
     started: Option<Instant>,
     live: SharedLive,
+    /// What the worker warned about its result.
+    warnings: Vec<String>,
 }
 
 impl Entry {
@@ -72,6 +74,7 @@ impl Entry {
             owned,
             started: None,
             live: SharedLive::default(),
+            warnings: Vec::new(),
         }
     }
 
@@ -182,6 +185,8 @@ pub struct JobStatus {
 pub struct Converted {
     pub by: Option<String>,
     pub secs: f64,
+    /// Warnings about the result, e.g. fonts that were replaced.
+    pub warnings: Vec<String>,
 }
 
 /// A job offered to a worker.
@@ -457,6 +462,7 @@ impl Pool {
             for w in warnings {
                 (self.log)(&format!("{}: on {worker}: {w}", e.job.spec.label));
             }
+            e.warnings.extend(warnings.iter().cloned());
         }
     }
 
@@ -539,10 +545,14 @@ impl Pool {
                     drop(i);
                     let secs = started.elapsed().as_secs_f64();
                     return result.map(|warnings| {
-                        for w in warnings {
+                        for w in &warnings {
                             (self.log)(&format!("{}: {w}", job.spec.label));
                         }
-                        Converted { by: None, secs }
+                        Converted {
+                            by: None,
+                            secs,
+                            warnings,
+                        }
                     });
                 }
                 State::Waiting if !entry.failed.is_empty() && self.here == 0 && others == 0 => {
@@ -570,10 +580,12 @@ impl Pool {
                 }
                 State::Done { worker } => {
                     let secs = entry.started.map_or(0.0, |t| t.elapsed().as_secs_f64());
+                    let warnings = std::mem::take(&mut entry.warnings);
                     inner.jobs.remove(&id);
                     return Ok(Converted {
                         by: Some(worker),
                         secs,
+                        warnings,
                     });
                 }
                 State::WorkerFailed { worker, error } => {

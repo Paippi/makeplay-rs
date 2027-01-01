@@ -842,3 +842,113 @@ encode = {{ crf = 30, preset = "veryslow" }}
     drop((worker, coordinator));
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn a_worker_gets_fonts_from_the_store() {
+    if !has_ffmpeg() {
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("makeplay-store-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let season = root.join("lib/tv/Show/Season 1");
+    std::fs::create_dir_all(&season).unwrap();
+    let font = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/makeplay-test-bold.ttf");
+    let ass = root.join("s.ass");
+    std::fs::write(
+        &ass,
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 320\nPlayResY: 240\n\n\
+         [V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+         Style: Default,Makeplay Test,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,1,0,2,10,10,10,1\n\n\
+         [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+         Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,Hello there\n",
+    )
+    .unwrap();
+    let (ass, font) = (ass.display().to_string(), font.display().to_string());
+    for (name, attach) in [("Show - S01E01.mkv", true), ("Show - S01E02.mkv", false)] {
+        let out = season.join(name).display().to_string();
+        let mut args = vec![
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=1280x720:r=25:d=1",
+            "-i",
+            &ass,
+        ];
+        if attach {
+            args.extend(["-attach", &font, "-metadata:s:t", "mimetype=font/ttf"]);
+        }
+        args.extend([
+            "-map",
+            "0",
+            "-map",
+            "1",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:s",
+            "ass",
+            "-metadata:s:s:0",
+            "language=eng",
+            &out,
+        ]);
+        ffmpeg(&args);
+    }
+    std::fs::write(root.join("token"), "0123456789abcdef0123\n").unwrap();
+    let port = port();
+    std::fs::write(
+        root.join("makeplay.toml"),
+        format!(
+            r#"library = "lib"
+
+[coordinator]
+listen = "127.0.0.1:{port}"
+token_file = "token"
+local_jobs = 0
+
+[profiles.small]
+output_dir = "../out"
+device = {{ containers = ["mp4"], video = [{{ codec = "h264", max_level = "3.0", max_bit_depth = 8, modes = [{{ max_width = 640, max_height = 480, max_fps = 30 }}] }}], audio = [] }}
+subtitles = {{ languages = ["en"], burn_styled = true }}
+encode = {{ crf = 35, preset = "ultrafast" }}
+"#
+        ),
+    )
+    .unwrap();
+    let coordinator = Running::start(&["-c", "makeplay.toml", "watch"], &root);
+    let server = format!("http://127.0.0.1:{port}");
+    let worker = Running::start(
+        &[
+            "worker",
+            "--server",
+            &server,
+            "--token-file",
+            "token",
+            "--name",
+            "pc",
+        ],
+        &root,
+    );
+    let outputs = [
+        root.join("out/tv/Show/Season 1/Show - S01E01.mp4"),
+        root.join("out/tv/Show/Season 1/Show - S01E02.mp4"),
+    ];
+    let started = Instant::now();
+    while !outputs.iter().all(|o| o.exists()) {
+        assert!(
+            started.elapsed() < Duration::from_secs(90),
+            "{}\n{}",
+            coordinator.output(),
+            worker.output()
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let log = coordinator.output();
+    assert_eq!(log.matches("converted on pc").count(), 2, "{log}");
+    // E02's release forgot the font; the worker got it from E01 through the store
+    assert!(!log.contains("was drawn with"), "{log}");
+    assert!(!log.contains("fonts missing"), "{log}");
+    drop((worker, coordinator));
+    std::fs::remove_dir_all(&root).unwrap();
+}
