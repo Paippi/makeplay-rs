@@ -5,6 +5,12 @@ Versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor 
 the coordinator and its workers; the notes say when. `makeplay --version` also names the
 commit it was built from.
 
+## 0.2.5 – 2027-01-02
+
+- `status` works out to-do videos again after an update that changes how it judges
+  them; 0.2.4 kept 0.2.3's verdict for linked videos, which still said just `changed`
+  (#34).
+
 ## 0.2.4 – 2027-01-02
 
 - `makeplay plan`, `run` and `adopt` take paths relative to where you are (or to the
