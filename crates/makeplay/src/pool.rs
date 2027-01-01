@@ -61,7 +61,16 @@ struct Entry {
     live: SharedLive,
     /// What the worker warned about its result.
     warnings: Vec<String>,
+    /// A job from before a restart made the same output while this one was waiting: its
+    /// run looks at the video again instead ([`SUPERSEDED`]).
+    superseded: bool,
 }
+
+/// [`Pool::convert`]'s error when a job from before a restart (carried on by a worker)
+/// made the job's output while it waited. Its run decides again from what's recorded
+/// now: the result may be all it needed (only unused subtitle files changed meanwhile),
+/// or not (the subtitles it burns changed).
+pub const SUPERSEDED: &str = "a job from before the restart made this output meanwhile";
 
 impl Entry {
     fn new(job: Job, state: State, owned: bool) -> Self {
@@ -75,6 +84,7 @@ impl Entry {
             started: None,
             live: SharedLive::default(),
             warnings: Vec::new(),
+            superseded: false,
         }
     }
 
@@ -321,6 +331,19 @@ impl Pool {
         }
     }
 
+    /// Labels of jobs restored after a restart that a worker is still on and no run has
+    /// taken over yet: they keep a slot busy, though nothing is waiting for them.
+    pub fn carried_on(&self) -> Vec<String> {
+        self.lock()
+            .jobs
+            .values()
+            .filter(|e| {
+                !e.owned && matches!(e.state, State::Leased { .. } | State::Uploading { .. })
+            })
+            .map(|e| e.job.spec.label.clone())
+            .collect()
+    }
+
     /// The partial outputs of leased jobs, which a startup cleanup must leave alone.
     pub fn leased_outputs(&self) -> Vec<PathBuf> {
         self.lock()
@@ -502,11 +525,10 @@ impl Pool {
     pub fn convert(&self, job: Job) -> Result<Converted, String> {
         let mut inner = self.lock();
         // A worker may already be converting it, since before a restart.
-        let key = job.key();
         let restored = inner
             .jobs
             .iter()
-            .find(|(_, e)| !e.owned && e.job.key() == key)
+            .find(|(_, e)| !e.owned && e.job.same_work(&job))
             .map(|(id, _)| *id);
         let id = match restored {
             Some(id) => {
@@ -551,6 +573,14 @@ impl Pool {
             };
             let entry = inner.jobs.get_mut(&id).expect("only removed here");
             match entry.state.clone() {
+                State::Waiting if entry.superseded => {
+                    (self.log)(&format!(
+                        "{}: made by the job from before the restart; looking again",
+                        entry.job.spec.label
+                    ));
+                    inner.jobs.remove(&id);
+                    return Err(SUPERSEDED.into());
+                }
                 State::Waiting if here_free && (entry.here_only || !worker_can) => {
                     entry.state = State::Here;
                     entry.start();
@@ -811,6 +841,19 @@ impl Pool {
                     }),
                     None => Err("no way to finish this job".into()),
                 };
+                if result.is_ok() {
+                    // a run that made its own job for the same output, still waiting for a
+                    // worker, looks at the video again rather than converting it twice
+                    for e in inner.jobs.values_mut() {
+                        let same_output = matches!(
+                            (&e.job.finish, &job.finish),
+                            (Some(a), Some(b)) if a.output == b.output
+                        );
+                        if e.owned && same_output && matches!(e.state, State::Waiting) {
+                            e.superseded = true;
+                        }
+                    }
+                }
                 match &result {
                     Ok(()) => (self.log)(&format!(
                         "{}: converted on {worker} (finished after a restart)",
@@ -1102,6 +1145,86 @@ mod tests {
         // the run itself puts the output in place
         assert!(d.join("r.wav").exists() && !d.join("final.wav").exists());
         assert_eq!(std::fs::read_dir(&jobs).unwrap().count(), 0, "forgotten");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_restored_job_is_taken_over_though_its_fonts_differ() {
+        let d = dir("takeover");
+        let jobs = d.join("jobs");
+        let with = |files: &[&str]| {
+            let mut j = finishing_job(&d);
+            j.spec.files = files.iter().map(|f| f.to_string()).collect();
+            j.finish.as_mut().unwrap().state = r#"{"source": {"ino": 1}, "plan_key": "p"}"#.into();
+            j
+        };
+        let before = Arc::new(restart(&jobs, LEASE));
+        let b = Arc::clone(&before);
+        let job = with(&["fonts/0-cabin.ttf"]);
+        std::thread::spawn(move || b.convert(job));
+        let offer = before
+            .worker_next("pc", &[], Duration::from_secs(5))
+            .unwrap();
+
+        let after = Arc::new(restart(&jobs, LEASE));
+        assert_eq!(after.carried_on(), ["r"], "a worker is on it");
+        // the store has learned more since: another font file too
+        let a = Arc::clone(&after);
+        let job = with(&["fonts/0-other.ttf", "fonts/1-cabin.ttf"]);
+        let run = std::thread::spawn(move || a.convert(job));
+        while !after.carried_on().is_empty() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            after.lock().jobs.len(),
+            1,
+            "no second job for the same video"
+        );
+        upload(&after, offer.lease).unwrap();
+        assert_eq!(run.join().unwrap().map(|c| c.by), Ok(Some("pc".into())));
+
+        // another plan is other work
+        let x = with(&[]);
+        let mut y = with(&[]);
+        y.finish.as_mut().unwrap().state = r#"{"source": {"ino": 1}, "plan_key": "q"}"#.into();
+        assert!(!x.same_work(&y));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_waiting_job_is_superseded_by_a_restored_one_for_the_same_output() {
+        let d = dir("superseded");
+        let jobs = d.join("jobs");
+        let with = |source: u64| {
+            let mut j = finishing_job(&d);
+            j.finish.as_mut().unwrap().state =
+                format!(r#"{{"source": {{"ino": {source}}}, "plan_key": "p"}}"#);
+            j
+        };
+        let before = Arc::new(restart(&jobs, LEASE));
+        let b = Arc::clone(&before);
+        let job = with(1);
+        std::thread::spawn(move || b.convert(job));
+        let offer = before
+            .worker_next("pc", &[], Duration::from_secs(5))
+            .unwrap();
+
+        // after the restart, a subtitle file appeared: the run's job is other work, and
+        // waits, as the only worker is busy with the old one
+        let after = Arc::new(restart(&jobs, LEASE));
+        let a = Arc::clone(&after);
+        let job = with(2);
+        let run = std::thread::spawn(move || a.convert(job));
+        while after.lock().jobs.len() < 2 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        upload(&after, offer.lease).unwrap();
+        assert_eq!(run.join().unwrap().map(|c| c.by), Err(SUPERSEDED.into()));
+        assert!(
+            d.join("final.wav").exists(),
+            "the old job's output is in place"
+        );
+        assert!(after.lock().jobs.is_empty());
         let _ = std::fs::remove_dir_all(d);
     }
 

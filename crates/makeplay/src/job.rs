@@ -192,6 +192,31 @@ impl Job {
         serde_json::to_string(&(&self.spec, &self.inputs, &self.finish)).expect("serializes")
     }
 
+    /// Whether `other` does the same work as this job: the same video (as recorded in the
+    /// state it would write) converted with the same plan into the same output. What the
+    /// job is given may differ between runs (fonts from the store, which keeps learning,
+    /// and their order), so the command and files aren't compared. Jobs without a
+    /// recorded source compare by [`Job::key`].
+    pub fn same_work(&self, other: &Job) -> bool {
+        let essence = |f: &Finish| {
+            let v: serde_json::Value = serde_json::from_str(&f.state).ok()?;
+            let source = v.get("source").filter(|s| !s.is_null())?.clone();
+            Some((source, v.get("plan_key").cloned()))
+        };
+        match (&self.finish, &other.finish) {
+            (Some(a), Some(b)) => match (essence(a), essence(b)) {
+                (Some(x), Some(y)) => {
+                    self.spec.label == other.spec.label
+                        && a.output == b.output
+                        && a.state_file == b.state_file
+                        && x == y
+                }
+                _ => self.key() == other.key(),
+            },
+            _ => self.key() == other.key(),
+        }
+    }
+
     /// Run the job on this machine. Returns warnings about the result (fonts that were
     /// replaced).
     pub fn run_here(&self, live: &SharedLive) -> Result<Vec<String>, String> {
