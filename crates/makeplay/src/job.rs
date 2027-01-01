@@ -167,6 +167,9 @@ pub struct Finish {
     /// The state file to write, and its contents.
     pub state_file: PathBuf,
     pub state: String,
+    /// The history file and the entry to add, completed with when, where and how long.
+    #[serde(default)]
+    pub history: Option<(PathBuf, crate::history::Entry)>,
 }
 
 impl Finish {

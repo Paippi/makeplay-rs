@@ -767,7 +767,8 @@ encode = {{ crf = 30, preset = "veryslow" }}
     loop {
         let out = status(&[]);
         seen_percent |= out.contains("%  (running");
-        if out.contains("left") {
+        // a running job's time left: "  50%  ~25s left"
+        if out.contains("%  ~") {
             eprintln!("{out}");
             assert!(out.contains("  pc  "), "{out}");
             assert!(out.contains("long  "), "{out}");
@@ -809,6 +810,35 @@ encode = {{ crf = 30, preset = "veryslow" }}
         "{out}"
     );
     assert!(out.contains("  pc       idle"), "{out}");
+
+    // the conversion is in the history, and status learned the worker's speed from it
+    let history = std::fs::read_to_string(root.join("history.jsonl")).unwrap();
+    let entry: serde_json::Value = serde_json::from_str(history.lines().next().unwrap()).unwrap();
+    assert_eq!(entry["worker"], "pc");
+    assert_eq!(entry["video"], "long.mkv");
+    assert!(
+        (entry["duration"].as_f64().unwrap() - 300.0).abs() < 1.0,
+        "{entry}"
+    );
+    assert!(entry["secs"].as_f64().unwrap() > 0.0);
+    assert_eq!(
+        entry["kind"],
+        serde_json::json!({"burn": false, "height": 1080, "hevc": false})
+    );
+    assert!(
+        out.contains("busy for") && out.contains(": 1 converted, 5m 0s of video (pc 1)"),
+        "{out}"
+    );
+    assert!(
+        out.contains("all time: 1 converted, 5m 0s of video, busy ") && out.contains("work: pc "),
+        "{out}"
+    );
+
+    // a new video: estimated at the worker's measured speed
+    std::fs::copy(lib.join("long.mkv"), lib.join("again.mkv")).unwrap();
+    let out = status(&[]);
+    assert!(out.contains("left to convert: 1 (5m 0s of video)"), "{out}");
+    assert!(out.contains(" with pc"), "{out}");
     drop((worker, coordinator));
     std::fs::remove_dir_all(&root).unwrap();
 }

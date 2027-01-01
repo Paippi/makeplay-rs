@@ -96,6 +96,21 @@ struct Saved {
     inputs: Vec<PathBuf>,
     output: PathBuf,
     finish: Option<Finish>,
+    /// When the worker started it, in seconds since 1970, so a restart doesn't lose it.
+    #[serde(default)]
+    started: Option<u64>,
+}
+
+/// An `Instant` as seconds since 1970, and back.
+fn to_unix(t: Instant) -> u64 {
+    crate::history::now().saturating_sub(t.elapsed().as_secs())
+}
+
+fn from_unix(secs: u64) -> Instant {
+    let ago = crate::history::now().saturating_sub(secs);
+    Instant::now()
+        .checked_sub(Duration::from_secs(ago))
+        .unwrap_or_else(Instant::now)
 }
 
 #[derive(Default)]
@@ -159,6 +174,14 @@ pub struct JobStatus {
     pub elapsed_secs: u64,
     pub percent: Option<f64>,
     pub left_secs: Option<f64>,
+}
+
+/// A finished conversion: who did it, and how long it took once started (preparation
+/// included, waiting for a worker not).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Converted {
+    pub by: Option<String>,
+    pub secs: f64,
 }
 
 /// A job offered to a worker.
@@ -250,6 +273,10 @@ impl Pool {
                         false,
                     );
                     e.start();
+                    // it's been running since before the restart
+                    if let Some(started) = s.started {
+                        e.started = Some(from_unix(started));
+                    }
                     e
                 });
             }
@@ -258,7 +285,7 @@ impl Pool {
         Ok(self)
     }
 
-    fn save(&self, lease: u64, worker: &str, job: &Job) {
+    fn save(&self, lease: u64, worker: &str, job: &Job, started: Option<Instant>) {
         let Some(dir) = &self.jobs_dir else { return };
         let saved = Saved {
             lease,
@@ -267,6 +294,7 @@ impl Pool {
             inputs: job.inputs.clone(),
             output: job.output.clone(),
             finish: job.finish.clone(),
+            started: started.map(to_unix),
         };
         let text = serde_json::to_string_pretty(&saved).expect("serializes");
         if let Err(e) = std::fs::write(dir.join(format!("{lease}.json")), text) {
@@ -444,7 +472,7 @@ impl Pool {
 
     /// Run `job` on a free slot, waiting for one. Returns the worker that did it, or
     /// `None` for this machine. On success the output file exists.
-    pub fn convert(&self, job: Job) -> Result<Option<String>, String> {
+    pub fn convert(&self, job: Job) -> Result<Converted, String> {
         let mut inner = self.lock();
         // A worker may already be converting it, since before a restart.
         let key = job.key();
@@ -500,6 +528,7 @@ impl Pool {
                     entry.state = State::Here;
                     entry.start();
                     let (job, live) = (Arc::clone(&entry.job), Arc::clone(&entry.live));
+                    let started = Instant::now();
                     inner.here_busy += 1;
                     drop(inner);
                     let result = job.run_here(&live);
@@ -508,11 +537,12 @@ impl Pool {
                     i.jobs.remove(&id);
                     self.cond.notify_all();
                     drop(i);
+                    let secs = started.elapsed().as_secs_f64();
                     return result.map(|warnings| {
                         for w in warnings {
                             (self.log)(&format!("{}: {w}", job.spec.label));
                         }
-                        None
+                        Converted { by: None, secs }
                     });
                 }
                 State::Waiting if !entry.failed.is_empty() && self.here == 0 && others == 0 => {
@@ -539,8 +569,12 @@ impl Pool {
                     continue;
                 }
                 State::Done { worker } => {
+                    let secs = entry.started.map_or(0.0, |t| t.elapsed().as_secs_f64());
                     inner.jobs.remove(&id);
-                    return Ok(Some(worker));
+                    return Ok(Converted {
+                        by: Some(worker),
+                        secs,
+                    });
                 }
                 State::WorkerFailed { worker, error } => {
                     let next = if self.here > 0 {
@@ -598,7 +632,7 @@ impl Pool {
                     seen: Instant::now(),
                 };
                 e.start();
-                self.save(lease, worker, &e.job);
+                self.save(lease, worker, &e.job, e.started);
                 (self.log)(&format!("{}: converting on {worker}", e.job.spec.label));
                 break Some(Offer {
                     lease,
@@ -725,12 +759,23 @@ impl Pool {
             .find(|(_, e)| {
                 !e.owned && matches!(e.state, State::Uploading { lease: l, .. } if l == lease)
             })
-            .map(|(id, e)| (*id, Arc::clone(&e.job)));
-        if let Some((id, job)) = unowned {
+            .map(|(id, e)| (*id, Arc::clone(&e.job), e.started));
+        if let Some((id, job, started)) = unowned {
             inner.jobs.remove(&id);
             if result.is_ok() {
                 result = match &job.finish {
-                    Some(f) => f.apply(&output),
+                    Some(f) => f.apply(&output).map(|()| {
+                        // the run would have recorded it
+                        if let Some((file, template)) = &f.history {
+                            let entry = crate::history::Entry {
+                                finished: crate::history::now(),
+                                worker: worker.clone(),
+                                secs: started.map_or(0.0, |t| t.elapsed().as_secs_f64()),
+                                ..template.clone()
+                            };
+                            let _ = crate::history::append(file, &entry);
+                        }
+                    }),
                     None => Err("no way to finish this job".into()),
                 };
                 match &result {
@@ -867,7 +912,7 @@ mod tests {
         assert_eq!(pool.capacity(), 2);
         let j = job(&d, "a");
         let out = j.output.clone();
-        assert_eq!(pool.convert(j), Ok(Some("pc".into())));
+        assert_eq!(pool.convert(j).map(|c| c.by), Ok(Some("pc".into())));
         assert_eq!(std::fs::read(out).unwrap(), b"done");
         worker.join().unwrap();
         let _ = std::fs::remove_dir_all(d);
@@ -908,8 +953,8 @@ mod tests {
         let (j1, j2) = (job(&d, "one"), job(&d, "two"));
         let p = Arc::clone(&pool);
         let first = std::thread::spawn(move || p.convert(j1));
-        assert_eq!(pool.convert(j2), Ok(None));
-        assert_eq!(first.join().unwrap(), Ok(None));
+        assert_eq!(pool.convert(j2).map(|c| c.by), Ok(None));
+        assert_eq!(first.join().unwrap().map(|c| c.by), Ok(None));
         workers.join().unwrap();
         let log = log.lock().unwrap().join("\n");
         assert!(log.contains("silent stopped answering"), "{log}");
@@ -940,7 +985,7 @@ mod tests {
             }
             let result = pool.convert(job(&d, "x"));
             if here == 1 {
-                assert_eq!(result, Ok(None));
+                assert_eq!(result.map(|c| c.by), Ok(None));
             } else {
                 assert!(result.is_err());
             }
@@ -956,6 +1001,7 @@ mod tests {
             output: d.join("final.wav"),
             state_file: d.join("state/r.json"),
             state: "{\"done\": true}".into(),
+            history: None,
         });
         j
     }
@@ -980,8 +1026,27 @@ mod tests {
             .unwrap();
         assert_eq!(std::fs::read_dir(&jobs).unwrap().count(), 1, "saved");
 
+        // pretend it was handed out ten minutes ago
+        let file = std::fs::read_dir(&jobs)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let mut saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let handed_out = saved["started"].as_u64().expect("start time saved");
+        assert!(handed_out.abs_diff(crate::history::now()) <= 2);
+        saved["started"] = (handed_out - 600).into();
+        std::fs::write(&file, saved.to_string()).unwrap();
+
         // after a restart: the worker carries on, its input is served
         let after = Arc::new(restart(&jobs, LEASE));
+        let running = after.status().running;
+        assert!(
+            (599..=602).contains(&running[0].elapsed_secs),
+            "still started ten minutes ago: {running:?}"
+        );
         assert!(after.worker_heartbeat(offer.lease, None));
         assert_eq!(
             after.worker_file(offer.lease, true, 0),
@@ -1000,7 +1065,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         upload(&after, offer.lease).unwrap();
-        assert_eq!(run.join().unwrap(), Ok(Some("pc".into())));
+        assert_eq!(run.join().unwrap().map(|c| c.by), Ok(Some("pc".into())));
         // the run itself puts the output in place
         assert!(d.join("r.wav").exists() && !d.join("final.wav").exists());
         assert_eq!(std::fs::read_dir(&jobs).unwrap().count(), 0, "forgotten");
@@ -1086,14 +1151,14 @@ mod tests {
             .spec
             .args
             .splice(at..at, ["-metadata".into(), "comment=subtitles=x".into()]);
-        assert_eq!(pool.convert(burning), Ok(None));
+        assert_eq!(pool.convert(burning).map(|c| c.by), Ok(None));
         // a plain one goes to it
         let p = Arc::clone(&pool);
         let plain = std::thread::spawn(move || p.convert(job(&dir("lacks2"), "plain")));
         let offer = bare.join().unwrap().expect("the plain job");
         assert_eq!(offer.job.label, "plain");
         upload(&pool, offer.lease).unwrap();
-        assert_eq!(plain.join().unwrap(), Ok(Some("bare".into())));
+        assert_eq!(plain.join().unwrap().map(|c| c.by), Ok(Some("bare".into())));
         let _ = std::fs::remove_dir_all(d);
         let _ = std::fs::remove_dir_all(dir("lacks2"));
     }
@@ -1127,7 +1192,7 @@ mod tests {
             upload(&p, offer.lease).unwrap();
         });
         let j = job(&d, "x");
-        assert_eq!(pool.convert(j), Ok(Some("server".into())));
+        assert_eq!(pool.convert(j).map(|c| c.by), Ok(Some("server".into())));
         pc.join().unwrap();
         server.join().unwrap();
 

@@ -86,8 +86,13 @@ doing:
 ```
 livingroom -> /srv/data/devices/rp3
   up to date    540   (312 linked, 228 converted)
-  to do           8   (makeplay status --todo)
-  failed          3   (makeplay status --failed)
+  to do          93   (makeplay status --todo)
+  failed          0
+
+left to convert: 93 (1d 13h of video)
+  ~1d 9h with pc and server   (alone: pc ~1d 14h, server ~5d 2h)
+busy for 3d 2h: 41 converted, 16h 5m of video (pc 29, server 12)
+all time: 412 converted, 6d 3h of video, busy 9d 4h in total; work: server 8d 20h, pc 2d 6h
 
 workers
   pc          Fire Force - S01E04 - The Hero and the Princess        43%  ~12m 0s left
@@ -95,8 +100,16 @@ workers
   waiting: 6   next: Fire Force - S01E05 …, …
 ```
 
-The time left appears after about half a minute of converting. Workers older than the
-coordinator show only how long they've been running.
+A running job's time left appears after about half a minute of converting. Workers older
+than the coordinator show only how long they've been running.
+
+The estimate for everything left comes from each worker's measured speed in the history
+of finished conversions (ADR-0015). It counts only connected workers, and names those
+without a finished conversion yet. To start it off with earlier conversions:
+
+```sh
+journalctl --user -u makeplay -o short-unix | makeplay history import
+```
 
 ## Reading the logs
 
