@@ -51,7 +51,10 @@ the originals, saving their space. It probes every video and deletes those copie
 
 `makeplay watch` processes the library, then keeps watching it: new or changed videos
 (and subtitle files) are processed once their copy has finished, and the whole library
-is rescanned every hour to catch anything missed. `contrib/makeplay.service` is a systemd
+is rescanned every hour to catch anything missed. Videos whose output was deleted come
+first, then new ones, then changed ones, so a long redo doesn't hold up what you want to
+watch. Delete an output and its video is redone next; `makeplay prioritize <videos or
+folders>` puts others first. `contrib/makeplay.service` is a systemd
 user service for it, with setup steps in its comments.
 
 ```

@@ -3,9 +3,10 @@ use makeplay::analyze::analyze;
 use makeplay::config::Config;
 use makeplay::coordinator::{self, read_token};
 use makeplay::pool::Pool;
+use makeplay::queue::Queue;
 use makeplay::report::duration;
 use makeplay::run::{Adopted, Outcome, RunOptions, adopt_video, run_video};
-use makeplay::watch::{WatchOptions, remove_partials, watch};
+use makeplay::watch::{WatchOptions, priority_file, remove_partials, watch};
 use makeplay::worker::WorkerOptions;
 use makeplay::{library, prune, report};
 use makeplay_plan::Decision;
@@ -95,6 +96,13 @@ enum Command {
         #[arg(long)]
         force: bool,
         /// Files or folders in the library to look at (default: all of it).
+        paths: Vec<PathBuf>,
+    },
+    /// Have the running `makeplay watch` look at these videos next, ahead of the rest of
+    /// its queue (e.g. to watch them soon). Folders mean every video in them.
+    Prioritize {
+        /// Videos or folders in the library (absolute, or relative to here or the library).
+        #[arg(required = true)]
         paths: Vec<PathBuf>,
     },
     /// Process the library, then keep watching it and process new and changed videos.
@@ -222,6 +230,7 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         }
+        Command::Prioritize { paths } => prioritize(&config, paths),
         Command::Worker { .. } => unreachable!("handled above"),
         Command::Watch { settle, rescan } => {
             // Workers first: one may be waiting to carry on with a job from before a
@@ -269,25 +278,21 @@ fn main() -> ExitCode {
                 retry_failed: false,
                 pool: Some(&pool),
             };
-            let result = watch(
-                &config,
-                opts,
-                |files| {
-                    process(&config, run_opts, files);
-                },
-                |paths| {
+            let queue = Queue::default();
+            std::thread::scope(|scope| {
+                scope.spawn(|| dispatch(&config, run_opts, &pool, &queue));
+                let result = watch(&config, opts, &queue, |paths| {
                     for path in paths {
                         prune_path(&config, path, false, false);
                     }
-                },
-            );
-            match result {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(e) => {
+                });
+                // The watch only ends on an error. The dispatcher never ends, and jobs it
+                // started are resumed by the next start, so don't wait for them.
+                if let Err(e) = result {
                     eprintln!("error: {e}");
-                    ExitCode::FAILURE
                 }
-            }
+                std::process::exit(1)
+            })
         }
     }
 }
@@ -318,6 +323,81 @@ fn videos(config: &Config, files: Vec<PathBuf>) -> Result<Vec<PathBuf>, ()> {
         .collect();
     library::scan(&config.library, &exclude)
         .map_err(|e| eprintln!("error: can't scan {}: {e}", config.library.display()))
+}
+
+/// Look at the videos in `queue` as they come, side by side up to the pool's capacity,
+/// forever (the watch mode).
+fn dispatch(config: &Config, opts: RunOptions, pool: &Pool, queue: &Queue) {
+    let running = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        loop {
+            while running.load(Ordering::SeqCst) >= pool.capacity() {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let Some((file, i, n)) = queue.pop(Duration::from_secs(1)) else {
+                continue;
+            };
+            running.fetch_add(1, Ordering::SeqCst);
+            let running = &running;
+            let prefix = if n > 1 {
+                format!("[{i}/{n}] ")
+            } else {
+                String::new()
+            };
+            scope.spawn(move || {
+                process_one(config, opts, &file, &prefix);
+                running.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+    });
+}
+
+/// Leave `paths` for the running watch to take next.
+fn prioritize(config: &Config, paths: Vec<PathBuf>) -> ExitCode {
+    let mut found = Vec::new();
+    for path in paths {
+        let candidates = [
+            std::path::absolute(&path).unwrap_or(path.clone()),
+            config.library.join(&path),
+        ];
+        match candidates
+            .iter()
+            .find(|p| p.exists() && p.starts_with(&config.library))
+        {
+            Some(p) if p.is_dir() || library::is_video(p) => found.push(p.clone()),
+            Some(p) => {
+                eprintln!("error: {} isn't a video", p.display());
+                return ExitCode::FAILURE;
+            }
+            None => {
+                eprintln!(
+                    "error: {} isn't in the library ({})",
+                    path.display(),
+                    config.library.display()
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    let file = priority_file(config);
+    let text: String = found.iter().map(|p| format!("{}\n", p.display())).collect();
+    let written = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&file)
+        .and_then(|mut f| f.write_all(text.as_bytes()));
+    if let Err(e) = written {
+        eprintln!("error: can't write {}: {e}", file.display());
+        return ExitCode::FAILURE;
+    }
+    for p in &found {
+        println!(
+            "next: {}",
+            p.strip_prefix(&config.library).unwrap_or(p).display()
+        );
+    }
+    println!("(taken by the running `makeplay watch` within a second)");
+    ExitCode::SUCCESS
 }
 
 /// Bring `files` up to date, printing what happens (nothing for videos already up to
