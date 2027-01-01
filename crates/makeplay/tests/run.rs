@@ -291,6 +291,25 @@ fn subtitle_changes_reuse_the_conversion() {
     assert_eq!(video_hash(&out), encoded);
     assert_eq!(run(), Outcome::UpToDate);
 
+    // the history has the conversion and the three subtitle updates
+    let history = makeplay::history::load(&config.history);
+    let tasks: Vec<_> = history.iter().map(|e| e.task).collect();
+    use makeplay::history::Task;
+    assert_eq!(
+        tasks,
+        [
+            Task::Convert,
+            Task::Subtitles,
+            Task::Subtitles,
+            Task::Subtitles
+        ]
+    );
+    assert!(
+        history[1..]
+            .iter()
+            .all(|e| e.kind.is_none() && e.worker == "here")
+    );
+
     // an adopted output has no plan key; a new subtitle still only remuxes it
     let state = root.join("out/.makeplay/big.mkv.json");
     let mut json: serde_json::Value =

@@ -18,7 +18,9 @@ not mean probing the whole library every time.
 to the configuration; `history = "..."` to move it): when it finished, the video and
 profile, the worker (`here` for the coordinator itself), the video's length, how long
 converting took once started (preparation included, waiting for a worker not), and the
-kind of work. The run that waited for the conversion writes it; a conversion finished
+kind of work. Subtitle updates (new subtitles put into an existing output, which rewrites
+it) are recorded too, marked as such: their time counts in the time spent, but they aren't
+conversions and don't count for speeds. The run that waited for the conversion writes it; a conversion finished
 after a restart with nobody waiting (ADR-0012) is written by the coordinator.
 
 **Kinds of work.** Speed depends less on movie or episode than on what's done to the

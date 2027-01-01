@@ -478,6 +478,7 @@ fn import_history(config: &Config) -> ExitCode {
             continue;
         };
         let worker = l.worker.clone().unwrap_or_else(|| HERE.into());
+        let task = l.task;
         let already = entries.iter().any(|e| {
             e.video == l.video && e.profile == l.profile && e.finished.abs_diff(l.finished) <= 5
         });
@@ -493,16 +494,21 @@ fn import_history(config: &Config) -> ExitCode {
             gone += 1;
             continue;
         };
-        let kind = *kinds
-            .entry((l.video.clone(), l.profile.clone()))
-            .or_insert_with(|| {
-                let v = makeplay::analyze::analyze(config, &config.library.join(&l.video)).ok()?;
-                let a = v.profiles.iter().find(|a| a.profile.name == l.profile)?;
-                match &a.decision {
-                    Ok(makeplay_plan::Decision::Convert(plan)) => Kind::of(&v, plan),
-                    _ => None,
-                }
-            });
+        let kind = if task == history::Task::Subtitles {
+            None
+        } else {
+            *kinds
+                .entry((l.video.clone(), l.profile.clone()))
+                .or_insert_with(|| {
+                    let v =
+                        makeplay::analyze::analyze(config, &config.library.join(&l.video)).ok()?;
+                    let a = v.profiles.iter().find(|a| a.profile.name == l.profile)?;
+                    match &a.decision {
+                        Ok(makeplay_plan::Decision::Convert(plan)) => Kind::of(&v, plan),
+                        _ => None,
+                    }
+                })
+        };
         entries.push(Entry {
             finished: l.finished,
             video: l.video,
@@ -511,6 +517,7 @@ fn import_history(config: &Config) -> ExitCode {
             duration,
             secs: l.secs,
             kind,
+            task,
         });
     }
     let added = entries.len() - before;
@@ -521,7 +528,7 @@ fn import_history(config: &Config) -> ExitCode {
         }
     }
     println!(
-        "added {added} conversions to {} ({known} already there, {gone} skipped: output and video gone)",
+        "added {added} entries to {} ({known} already there, {gone} skipped: output and video gone)",
         config.history.display()
     );
     ExitCode::SUCCESS

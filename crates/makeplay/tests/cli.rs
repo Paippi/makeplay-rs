@@ -108,7 +108,8 @@ fn history_is_imported_from_the_journal() {
          1766862000.5 host makeplay[1]: [1/2] tv/a.mkv: small transcode ...\n\
          1766862858.5 host makeplay[1]: [1/2] tv/a.mkv: small converted in 3m 0s -> {out}\n\
          1766869999.5 host makeplay[1]: tv/gone.mkv: small converted on pc in 2h 10m -> /nonexistent/gone.mp4\n\
-         1766870500.5 host makeplay[1]: tv/a.mkv: small converted on pc in 1m 0s -> /nonexistent/redone.mp4\n"
+         1766870500.5 host makeplay[1]: tv/a.mkv: small converted on pc in 1m 0s -> /nonexistent/redone.mp4\n\
+         1766871000.5 host makeplay[1]: [5/9] tv/a.mkv: small subtitles updated in 2m 0s -> {out}\n"
     );
     let import = || {
         let mut child = Command::new(env!("CARGO_BIN_EXE_makeplay"))
@@ -130,7 +131,7 @@ fn history_is_imported_from_the_journal() {
     };
     let first = import();
     // the redone one's output is gone, but its video is there to measure
-    assert!(first.contains("added 2 conversions"), "{first}");
+    assert!(first.contains("added 3 entries"), "{first}");
     assert!(
         first.contains("1 skipped: output and video gone"),
         "{first}"
@@ -151,7 +152,7 @@ fn history_is_imported_from_the_journal() {
     // importing again adds nothing
     let again = import();
     assert!(
-        again.contains("added 0 conversions") && again.contains("2 already there"),
+        again.contains("added 0 entries") && again.contains("3 already there"),
         "{again}"
     );
     let history = std::fs::read_to_string(root.join("history.jsonl")).unwrap();
@@ -169,5 +170,11 @@ fn history_is_imported_from_the_journal() {
         (redone["duration"].as_f64().unwrap() - 3.0).abs() < 0.1,
         "{redone}"
     );
+    // a subtitle update: its time, marked as such
+    let subtitles: serde_json::Value =
+        serde_json::from_str(history.lines().nth(2).unwrap()).unwrap();
+    assert_eq!(subtitles["task"], "subtitles");
+    assert_eq!(subtitles["secs"], 120.0);
+    assert_eq!(subtitles["kind"], serde_json::Value::Null);
     std::fs::remove_dir_all(&root).unwrap();
 }

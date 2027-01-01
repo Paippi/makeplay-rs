@@ -379,8 +379,8 @@ fn render_estimate(
             .iter()
             .map(|(w, n)| format!("{} {n}", worker_name(w)))
             .collect();
-        let what = if s.converted == 0 {
-            "nothing finished yet".to_owned()
+        let mut what = if s.converted == 0 {
+            "nothing converted yet".to_owned()
         } else {
             format!(
                 "{} converted, {} of video ({})",
@@ -389,6 +389,9 @@ fn render_estimate(
                 by.join(", ")
             )
         };
+        if s.subtitles > 0 {
+            what.push_str(&format!(", {} subtitle updates", s.subtitles));
+        }
         let when = if s.ongoing {
             "busy for"
         } else {
@@ -403,9 +406,14 @@ fn render_estimate(
             .iter()
             .map(|(w, secs)| format!("{} {}", worker_name(w), long_duration(**secs)))
             .collect();
+        let subtitles = if t.subtitles > 0 {
+            format!(", {} subtitle updates", t.subtitles)
+        } else {
+            String::new()
+        };
         let _ = writeln!(
             out,
-            "all time: {} converted, {} of video, busy {} in total; work: {}",
+            "all time: {} converted, {} of video{subtitles}, busy {} in total; work: {}",
             t.converted,
             long_duration(t.video_secs),
             long_duration(t.busy_secs),
@@ -692,10 +700,12 @@ problems
             converted: 41,
             video_secs: 16.0 * 3600.0 + 300.0,
             by_worker: [("pc".to_string(), 29), (HERE.to_string(), 12)].into(),
+            subtitles: 0,
             ongoing: true,
         };
         let totals = Totals {
             converted: 412,
+            subtitles: 3,
             video_secs: 6.0 * 86_400.0 + 3.0 * 3600.0,
             busy_secs: 9.0 * 86_400.0 + 4.0 * 3600.0,
             work: [
@@ -710,7 +720,7 @@ left to convert: 93 (1d 13h of video)
   ~1d 9h with pc and server   (alone: pc ~1d 14h, server ~5d 2h)
   not counted yet (no conversions measured): laptop
 busy for 3d 2h: 41 converted, 16h 5m of video (this machine 12, pc 29)
-all time: 412 converted, 6d 3h of video, busy 9d 4h in total; work: server 8d 20h, pc 2d 6h
+all time: 412 converted, 6d 3h of video, 3 subtitle updates, busy 9d 4h in total; work: server 8d 20h, pc 2d 6h
 ";
         assert_eq!(out, expected, "\n{out}");
     }

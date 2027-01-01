@@ -275,9 +275,25 @@ fn run<'a>(
             }),
             Ok(Decision::Convert(plan)) if subtitles_only && !plan.burns_subtitles() => {
                 let started = Instant::now();
-                update_subtitles(&analysis, plan, &a.output).map(|()| Outcome::SubtitlesUpdated {
-                    output: a.output.clone(),
-                    elapsed: started.elapsed(),
+                update_subtitles(&analysis, plan, &a.output).map(|()| {
+                    // the time it took counts, though it isn't a conversion (ADR-0015)
+                    let entry = history::Entry {
+                        finished: history::now(),
+                        video: library_path(config, video),
+                        profile: a.profile.name.clone(),
+                        worker: history::HERE.into(),
+                        duration: analysis.probe.format.duration.unwrap_or(0.0),
+                        secs: started.elapsed().as_secs_f64(),
+                        kind: None,
+                        task: history::Task::Subtitles,
+                    };
+                    if let Err(e) = history::append(&config.history, &entry) {
+                        eprintln!("{e}");
+                    }
+                    Outcome::SubtitlesUpdated {
+                        output: a.output.clone(),
+                        elapsed: started.elapsed(),
+                    }
                 })
             }
             Ok(Decision::Convert(plan)) => {
@@ -301,6 +317,7 @@ fn run<'a>(
                     duration: analysis.probe.format.duration.unwrap_or(0.0),
                     secs: 0.0,
                     kind: history::Kind::of(&analysis, plan),
+                    task: history::Task::Convert,
                 };
                 let finish = Finish {
                     output: a.output.clone(),

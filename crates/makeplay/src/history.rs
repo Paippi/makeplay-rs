@@ -66,7 +66,19 @@ impl Kind {
     }
 }
 
-/// One finished conversion.
+/// What a history entry was.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Task {
+    /// A conversion (or remux) into a new output.
+    #[default]
+    Convert,
+    /// New subtitles put into an existing output: costs time (the output is rewritten),
+    /// but isn't a conversion and says nothing about a worker's speed.
+    Subtitles,
+}
+
+/// One finished conversion or subtitle update.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
     /// When it finished, in seconds since 1970.
@@ -80,8 +92,16 @@ pub struct Entry {
     pub duration: f64,
     /// How long converting took, preparation included, in seconds.
     pub secs: f64,
-    /// `None` for remuxes.
+    /// `None` for remuxes and subtitle updates.
     pub kind: Option<Kind>,
+    #[serde(default, skip_serializing_if = "Task::is_convert")]
+    pub task: Task,
+}
+
+impl Task {
+    fn is_convert(&self) -> bool {
+        *self == Task::Convert
+    }
 }
 
 impl Entry {
@@ -224,6 +244,9 @@ pub struct Streak {
     pub video_secs: f64,
     /// Conversions per worker.
     pub by_worker: BTreeMap<String, usize>,
+    /// Subtitle updates.
+    #[serde(default)]
+    pub subtitles: usize,
     /// Still going.
     pub ongoing: bool,
 }
@@ -276,9 +299,13 @@ pub fn streak(entries: &[Entry], now: u64, busy: bool, started: Option<u64>) -> 
         since = since.min(st as f64);
     }
     for (_, _, e) in &spans[first..] {
-        s.converted += 1;
-        s.video_secs += e.duration;
-        *s.by_worker.entry(e.worker.clone()).or_default() += 1;
+        if e.task == Task::Convert {
+            s.converted += 1;
+            s.video_secs += e.duration;
+            *s.by_worker.entry(e.worker.clone()).or_default() += 1;
+        } else {
+            s.subtitles += 1;
+        }
     }
     let end = if ongoing { now_f } else { latest_end };
     s.secs = (end - since).max(0.0) as u64;
@@ -289,6 +316,9 @@ pub fn streak(entries: &[Entry], now: u64, busy: bool, started: Option<u64>) -> 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Totals {
     pub converted: usize,
+    /// Subtitle updates (their time counts in `busy_secs` and `work`).
+    #[serde(default)]
+    pub subtitles: usize,
     /// Video time converted, in seconds.
     pub video_secs: f64,
     /// Real time during which at least one conversion ran, in seconds.
@@ -306,8 +336,13 @@ pub fn totals(entries: &[Entry], now: u64, running: &[(String, u64)]) -> Option<
     let mut t = Totals::default();
     let mut spans: Vec<(f64, f64)> = Vec::new();
     for e in entries {
-        t.converted += 1;
-        t.video_secs += e.duration;
+        match e.task {
+            Task::Convert => {
+                t.converted += 1;
+                t.video_secs += e.duration;
+            }
+            Task::Subtitles => t.subtitles += 1,
+        }
         *t.work.entry(e.worker.clone()).or_default() += e.secs;
         spans.push((e.started(), e.finished as f64));
     }
@@ -355,6 +390,7 @@ pub struct Logged {
     pub worker: Option<String>,
     pub secs: f64,
     pub output: String,
+    pub task: Task,
 }
 
 /// `42s`, `3m 5s`, `2h 10m`, `1d 9h` -> seconds.
@@ -384,7 +420,10 @@ pub fn parse_journal_line(line: &str) -> Option<Logged> {
         Some(m) => m.split_once("] ")?.1,
         None => message,
     };
-    let (label, done) = message.split_once(" converted ")?;
+    let (task, (label, done)) = match message.split_once(" converted ") {
+        Some(split) => (Task::Convert, split),
+        None => (Task::Subtitles, message.split_once(" subtitles updated ")?),
+    };
     let (video, profile) = label.rsplit_once(": ")?;
     let (worker, done) = match done.strip_prefix("on ") {
         Some(d) => {
@@ -401,6 +440,7 @@ pub fn parse_journal_line(line: &str) -> Option<Logged> {
         worker,
         secs: parse_duration(took)?,
         output: output.trim().to_owned(),
+        task,
     })
 }
 
@@ -428,6 +468,7 @@ mod tests {
             duration,
             secs,
             kind,
+            task: Task::Convert,
         }
     }
 
@@ -551,8 +592,16 @@ mod tests {
         )
         .unwrap();
         assert_eq!((l.worker.as_deref(), l.secs), (Some("pc"), 7800.0));
+        let l = parse_journal_line(
+            "1767000000.1 host makeplay[9]: [2/453] movies/Clue (1985).mkv: livingroom subtitles updated in 7m 47s -> /o/c.mkv",
+        )
+        .unwrap();
+        assert_eq!(l.task, Task::Subtitles);
+        assert_eq!(
+            (l.video.as_str(), l.secs),
+            ("movies/Clue (1985).mkv", 467.0)
+        );
         for other in [
-            "1767000000.1 host makeplay[9]: [2/453] movies/Clue.mkv: livingroom subtitles updated in 7m 47s -> /o/c.mkv",
             "1767000000.1 host makeplay[9]: tv/a.mkv: livingroom: converting on pc",
             "1767000000.1 host systemd[1]: Started makeplay.service",
             "-- Boot 1234 --",
@@ -568,11 +617,19 @@ mod tests {
             entry(1_500, "pc", 100.0, 1_000.0, Some(ANIME)),     // 500..1500
             entry(10_000, "server", 50.0, 2_000.0, None),        // 8000..10000
         ];
+        let mut h = h.to_vec();
+        // a subtitle update: time, but not a conversion
+        h.push(Entry {
+            task: Task::Subtitles,
+            ..entry(12_000, "here", 1400.0, 500.0, None)
+        });
         let t = totals(&h, 20_000, &[("pc".into(), 19_000)]).unwrap();
         assert_eq!(t.converted, 3);
         assert_eq!(t.video_secs, 250.0);
-        // 0..1500, 8000..10000 and the running 19000..20000
-        assert_eq!(t.busy_secs, 1_500.0 + 2_000.0 + 1_000.0);
+        assert_eq!(t.subtitles, 1);
+        // 0..1500, 8000..10000, 11500..12000 and the running 19000..20000
+        assert_eq!(t.busy_secs, 1_500.0 + 2_000.0 + 500.0 + 1_000.0);
+        assert_eq!(t.work["here"], 500.0);
         assert_eq!(t.work["server"], 3_000.0);
         assert_eq!(t.work["pc"], 2_000.0);
         assert!(t.work.values().all(|w| *w <= t.busy_secs));
