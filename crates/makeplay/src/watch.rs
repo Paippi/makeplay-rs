@@ -8,6 +8,7 @@
 
 use crate::config::Config;
 use crate::library;
+use crate::priority::Priorities;
 use crate::queue::Queue;
 use crate::run::{Record, record};
 use canplay::parse_sidecar;
@@ -182,33 +183,31 @@ pub fn by_need(config: &Config, files: Vec<PathBuf>) -> Vec<(PathBuf, bool)> {
     ranked.into_iter().map(|(n, f)| (f, n < 3)).collect()
 }
 
-/// Where `makeplay prioritize` leaves videos for the running watch, one path per line.
-pub fn priority_file(config: &Config) -> PathBuf {
+/// The folder of makeplay's own files next to the configuration (history, priorities).
+pub fn state_dir(config: &Config) -> PathBuf {
     config
         .history
         .parent()
         .unwrap_or(Path::new("."))
-        .join("prioritize")
+        .to_path_buf()
 }
 
-/// The videos `makeplay prioritize` asked for, taking them from the file.
-fn take_priority(config: &Config) -> Vec<PathBuf> {
-    let file = priority_file(config);
-    let Ok(text) = std::fs::read_to_string(&file) else {
-        return Vec::new();
+/// Videos for `path` from `makeplay prioritize`: itself, or those in a folder; nothing
+/// outside the library or that isn't a video.
+fn prioritized_videos(config: &Config, path: PathBuf) -> Vec<PathBuf> {
+    let videos = if path.is_dir() {
+        library::scan(&path, &output_dirs(config)).unwrap_or_default()
+    } else {
+        vec![path]
     };
-    let _ = std::fs::remove_file(&file);
-    text.lines()
-        .map(PathBuf::from)
-        .flat_map(|p| {
-            if p.is_dir() {
-                library::scan(&p, &output_dirs(config)).unwrap_or_default()
-            } else {
-                vec![p]
-            }
-        })
-        .filter(|p| p.starts_with(&config.library) && library::is_video(p) && p.exists())
+    videos
+        .into_iter()
+        .filter(|p| in_library(config, p))
         .collect()
+}
+
+fn in_library(config: &Config, p: &Path) -> bool {
+    p.starts_with(&config.library) && library::is_video(p) && p.is_file()
 }
 
 /// The videos whose output `deleted` was, if they're still in the library: those with the
@@ -243,7 +242,8 @@ fn sources_of_output(config: &Config, deleted: &Path) -> Vec<PathBuf> {
 
 /// Watch the library forever, filling `queue` with videos that need a look: everything at
 /// startup and at each rescan (most needed first), settled videos after changes, and at
-/// the front, videos whose output was deleted and those `makeplay prioritize` names.
+/// the front, videos whose output was deleted and those `makeplay prioritize` names (kept
+/// in `priorities` until done, so they come first again after a restart).
 /// `gone` is called with files and folders that disappeared from the library (deleted,
 /// renamed or moved away), and with the whole library before each full scan, so their
 /// outputs can be removed.
@@ -251,8 +251,14 @@ pub fn watch(
     config: &Config,
     opts: WatchOptions,
     queue: &Queue,
+    priorities: &Priorities,
     mut gone: impl FnMut(&[PathBuf]),
 ) -> Result<(), String> {
+    // priorities first, before the dispatcher has anything else to take
+    priorities.retain(|p| in_library(config, p));
+    queue.push_front(priorities.pending());
+    queue.push_front(priorities.take_inbox(|p| prioritized_videos(config, p)));
+
     let (tx, rx) = mpsc::channel();
     let mut watcher =
         notify::recommended_watcher(tx).map_err(|e| format!("can't watch files: {e}"))?;
@@ -316,7 +322,7 @@ pub fn watch(
             Err(mpsc::RecvTimeoutError::Disconnected) => return Err("file watcher stopped".into()),
         }
 
-        let asked = take_priority(config);
+        let asked = priorities.take_inbox(|p| prioritized_videos(config, p));
         if !asked.is_empty() {
             queue.push_front(asked);
         }

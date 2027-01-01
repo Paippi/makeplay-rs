@@ -15,6 +15,7 @@ pub mod history;
 pub mod job;
 pub mod library;
 pub mod pool;
+pub mod priority;
 pub mod prune;
 pub mod queue;
 pub mod report;

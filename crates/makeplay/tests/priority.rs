@@ -127,6 +127,15 @@ encode = {{ crf = 35, preset = "ultrafast" }}
         std::thread::sleep(Duration::from_millis(100));
     }
     assert!(!file.exists(), "taken");
+    // kept until done; these are up to date, so done at once
+    let kept = root.join("prioritized");
+    for _ in 0..50 {
+        if !kept.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(!kept.exists(), "all done");
 
     let _ = watch.kill();
     let _ = watch.wait();
