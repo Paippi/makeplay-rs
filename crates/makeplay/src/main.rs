@@ -29,6 +29,13 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+enum HistoryCommand {
+    /// Add conversions from makeplay's log, read from stdin:
+    /// journalctl --user -u makeplay -o short-unix | makeplay history import
+    Import,
+}
+
+#[derive(Subcommand)]
 enum Command {
     /// Show what would be done for each video and profile, without changing anything.
     Plan {
@@ -68,6 +75,11 @@ enum Command {
         /// Everything as JSON.
         #[arg(long)]
         json: bool,
+    },
+    /// The record of finished conversions that status learns speeds from.
+    History {
+        #[command(subcommand)]
+        command: HistoryCommand,
     },
     /// Remove outputs whose video is gone from the library (deleted, or upgraded under
     /// another name), with their subtitle files and records. `watch` does this by itself.
@@ -150,6 +162,9 @@ fn main() -> ExitCode {
             }
         }
         Command::Adopt { relink, files } => adopt(&config, relink, files),
+        Command::History {
+            command: HistoryCommand::Import,
+        } => import_history(&config),
         Command::Status { failed, todo, json } => match makeplay::status::summarize(&config) {
             Ok(summary) if json => {
                 println!(
@@ -445,6 +460,68 @@ fn prune_path(config: &Config, path: &Path, dry_run: bool, force: bool) -> Optio
         }
     }
     ok.then_some(orphans.len())
+}
+
+/// Add conversions from makeplay's journal (stdin) to the history. The video's length
+/// comes from the output, the kind of work from analysing the video as it is now.
+fn import_history(config: &Config) -> ExitCode {
+    use makeplay::history::{self, Entry, HERE, Kind};
+    use std::io::BufRead;
+    let mut entries = history::load(&config.history);
+    let before = entries.len();
+    let (mut known, mut gone) = (0, 0);
+    let mut kinds: std::collections::HashMap<(String, String), Option<Kind>> = Default::default();
+    for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+        let Some(l) = history::parse_journal_line(&line) else {
+            continue;
+        };
+        let worker = l.worker.clone().unwrap_or_else(|| HERE.into());
+        let already = entries.iter().any(|e| {
+            e.video == l.video && e.profile == l.profile && e.finished.abs_diff(l.finished) <= 5
+        });
+        if already {
+            known += 1;
+            continue;
+        }
+        let Some(duration) = canplay::Probe::run(Path::new(&l.output))
+            .ok()
+            .and_then(|p| p.format.duration)
+        else {
+            gone += 1;
+            continue;
+        };
+        let kind = *kinds
+            .entry((l.video.clone(), l.profile.clone()))
+            .or_insert_with(|| {
+                let v = makeplay::analyze::analyze(config, &config.library.join(&l.video)).ok()?;
+                let a = v.profiles.iter().find(|a| a.profile.name == l.profile)?;
+                match &a.decision {
+                    Ok(makeplay_plan::Decision::Convert(plan)) => Kind::of(&v, plan),
+                    _ => None,
+                }
+            });
+        entries.push(Entry {
+            finished: l.finished,
+            video: l.video,
+            profile: l.profile,
+            worker,
+            duration,
+            secs: l.secs,
+            kind,
+        });
+    }
+    let added = entries.len() - before;
+    if added > 0
+        && let Err(e) = history::save(&config.history, &mut entries)
+    {
+        eprintln!("error: {e}");
+        return ExitCode::FAILURE;
+    }
+    println!(
+        "added {added} conversions to {} ({known} already there, {gone} skipped: output gone)",
+        config.history.display()
+    );
+    ExitCode::SUCCESS
 }
 
 fn worker(server: String, token_file: &Path, name: Option<String>) -> ExitCode {

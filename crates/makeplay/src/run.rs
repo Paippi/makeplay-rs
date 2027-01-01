@@ -13,9 +13,10 @@
 use crate::analyze::{Analysis, VideoAnalysis, analyze};
 use crate::config::{Config, Profile};
 use crate::embed;
+use crate::history;
 use crate::job::{Finish, Job, JobSpec, Step, last_lines, log_font_choices};
 use crate::library;
-use crate::pool::Pool;
+use crate::pool::{Converted, Pool};
 use canplay::SubtitleSource;
 use canplay::check::SubtitleAction;
 use canplay::find_sidecars;
@@ -291,12 +292,33 @@ fn run<'a>(
                     plan_key: plan_key.clone(),
                     subtitles: None,
                 };
+                // what the history records when it's done (ADR-0015)
+                let template = history::Entry {
+                    finished: 0,
+                    video: library_path(config, video),
+                    profile: a.profile.name.clone(),
+                    worker: String::new(),
+                    duration: analysis.probe.format.duration.unwrap_or(0.0),
+                    secs: 0.0,
+                    kind: history::Kind::of(&analysis, plan),
+                };
                 let finish = Finish {
                     output: a.output.clone(),
                     state_file: state_file.clone(),
                     state: serde_json::to_string_pretty(&done).expect("state serializes"),
+                    history: Some((config.history.clone(), template.clone())),
                 };
-                convert(&analysis, plan, &a.output, label, finish, pool).map(|by| {
+                convert(&analysis, plan, &a.output, label, finish, pool).map(|done| {
+                    let entry = history::Entry {
+                        finished: history::now(),
+                        worker: done.by.clone().unwrap_or_else(|| history::HERE.into()),
+                        secs: done.secs,
+                        ..template
+                    };
+                    if let Err(e) = history::append(&config.history, &entry) {
+                        eprintln!("{e}");
+                    }
+                    let by = done.by;
                     Outcome::Converted {
                         output: a.output.clone(),
                         elapsed: started.elapsed(),
@@ -639,7 +661,7 @@ fn convert(
     label: String,
     finish: Finish,
     pool: &Pool,
-) -> Result<Option<String>, String> {
+) -> Result<Converted, String> {
     let dir = output.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir).map_err(|e| format!("can't create {}: {e}", dir.display()))?;
     let work = TempDir::new().map_err(|e| format!("can't create a temporary directory: {e}"))?;

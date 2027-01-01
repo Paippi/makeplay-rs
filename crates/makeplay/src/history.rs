@@ -1,0 +1,527 @@
+//! A record of finished conversions (ADR-0015), for estimating how long the rest will
+//! take and for seeing how long it's been going.
+//!
+//! One JSON line per conversion in the history file: when it finished, what, where, how
+//! long the video is, how long converting it took, and what kind of work it was. Each
+//! worker's speed (video time per real time) is learned from it per kind of work,
+//! weighted towards recent conversions, so it follows changes in content and load.
+
+use crate::analyze::VideoAnalysis;
+use makeplay_plan::{Plan, VideoPlan};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// The name for conversions made by the coordinator itself.
+pub const HERE: &str = "here";
+
+/// What makes a conversion fast or slow, apart from its length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct Kind {
+    /// Subtitles burned in (libass rendering every frame).
+    pub burn: bool,
+    /// The source's height class: 480, 720, 1080 or 2160.
+    pub height: u32,
+    /// An HEVC source (slow to decode).
+    pub hevc: bool,
+}
+
+impl Kind {
+    /// The kind of converting `v` for `plan`, or `None` if the video is only copied
+    /// (a remux, which takes seconds whatever the machine).
+    pub fn of(v: &VideoAnalysis, plan: &Plan) -> Option<Kind> {
+        let VideoPlan::Encode(e) = &plan.video else {
+            return None;
+        };
+        let video = v
+            .probe
+            .streams
+            .iter()
+            .find(|s| s.kind == canplay::StreamKind::Video && s.height.is_some());
+        let height = video.and_then(|s| s.height).unwrap_or(1080);
+        let class = match height {
+            0..=576 => 480,
+            577..=800 => 720,
+            801..=1200 => 1080,
+            _ => 2160,
+        };
+        Some(Kind {
+            burn: e.burn.is_some(),
+            height: class,
+            hevc: video.and_then(|s| s.codec_name.as_deref()) == Some("hevc"),
+        })
+    }
+
+    pub fn describe(&self) -> String {
+        let mut s = format!("{}p", self.height);
+        if self.hevc {
+            s.push_str(" HEVC");
+        }
+        if self.burn {
+            s.push_str(" burned subtitles");
+        }
+        s
+    }
+}
+
+/// One finished conversion.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Entry {
+    /// When it finished, in seconds since 1970.
+    pub finished: u64,
+    /// The video's path in the library.
+    pub video: String,
+    pub profile: String,
+    /// The worker, or [`HERE`].
+    pub worker: String,
+    /// The video's length in seconds.
+    pub duration: f64,
+    /// How long converting took, preparation included, in seconds.
+    pub secs: f64,
+    /// `None` for remuxes.
+    pub kind: Option<Kind>,
+}
+
+impl Entry {
+    fn started(&self) -> f64 {
+        self.finished as f64 - self.secs
+    }
+
+    /// Video time per real time.
+    fn speed(&self) -> Option<f64> {
+        (self.kind.is_some() && self.secs >= 1.0 && self.duration > 0.0)
+            .then(|| self.duration / self.secs)
+    }
+}
+
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// Add an entry to the history file.
+pub fn append(path: &Path, entry: &Entry) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|e| format!("can't write {}: {e}", path.display()))?;
+    let line = serde_json::to_string(entry).expect("serializes");
+    writeln!(f, "{line}").map_err(|e| format!("can't write {}: {e}", path.display()))
+}
+
+/// Every entry in the history file, oldest first. Unreadable lines are skipped.
+pub fn load(path: &Path) -> Vec<Entry> {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let mut entries: Vec<Entry> = text
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    entries.sort_by_key(|e| e.finished);
+    entries
+}
+
+/// Replace the history file with `entries` (sorted by when they finished).
+pub fn save(path: &Path, entries: &mut [Entry]) -> Result<(), String> {
+    entries.sort_by_key(|e| e.finished);
+    let mut text = String::new();
+    for e in entries.iter() {
+        text.push_str(&serde_json::to_string(e).expect("serializes"));
+        text.push('\n');
+    }
+    let tmp = path.with_extension("jsonl.tmp");
+    std::fs::write(&tmp, text).map_err(|e| format!("can't write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("can't write {}: {e}", path.display()))
+}
+
+/// How much each conversion counts against the ones before: recent ones matter most.
+const WEIGHT: f64 = 0.3;
+
+/// Each worker's recent speed, per kind of work and overall.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Speeds {
+    by_kind: BTreeMap<(String, Kind), f64>,
+    overall: BTreeMap<String, f64>,
+}
+
+impl Speeds {
+    pub fn learn(entries: &[Entry]) -> Self {
+        let mut s = Speeds::default();
+        let blend = |old: Option<&f64>, new: f64| old.map_or(new, |o| o + WEIGHT * (new - o));
+        for e in entries {
+            let (Some(kind), Some(speed)) = (e.kind, e.speed()) else {
+                continue;
+            };
+            let key = (e.worker.clone(), kind);
+            let v = blend(s.by_kind.get(&key), speed);
+            s.by_kind.insert(key, v);
+            let v = blend(s.overall.get(&e.worker), speed);
+            s.overall.insert(e.worker.clone(), v);
+        }
+        s
+    }
+
+    /// `worker`'s speed for `kind`; its overall speed if it hasn't done this kind yet.
+    pub fn speed(&self, worker: &str, kind: Kind) -> Option<f64> {
+        self.by_kind
+            .get(&(worker.to_owned(), kind))
+            .or_else(|| self.overall.get(worker))
+            .copied()
+    }
+
+    pub fn knows(&self, worker: &str) -> bool {
+        self.overall.contains_key(worker)
+    }
+}
+
+/// Something still to convert.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Work {
+    /// Video seconds left.
+    pub secs: f64,
+    pub kind: Kind,
+    /// The worker already converting it.
+    pub on: Option<String>,
+}
+
+/// Roughly how long `workers` need for `work`, in seconds; `None` if none of them has a
+/// known speed. Work is shared among the workers in proportion to their speed, except
+/// that what's running stays on its worker when that worker is among them, and nothing
+/// finishes sooner than its longest single piece on the fastest worker that can take it.
+pub fn estimate(work: &[Work], workers: &[&str], speeds: &Speeds) -> Option<f64> {
+    let mut shared = 0.0;
+    let mut longest: f64 = 0.0;
+    let mut any = false;
+    for w in work {
+        if let Some(on) = w.on.as_deref().filter(|on| workers.contains(on)) {
+            if let Some(s) = speeds.speed(on, w.kind) {
+                longest = longest.max(w.secs / s);
+                shared += w.secs
+                    / workers
+                        .iter()
+                        .filter_map(|x| speeds.speed(x, w.kind))
+                        .sum::<f64>();
+                any = true;
+                continue;
+            }
+        }
+        let rates: Vec<f64> = workers
+            .iter()
+            .filter_map(|x| speeds.speed(x, w.kind))
+            .collect();
+        let total: f64 = rates.iter().sum();
+        if total <= 0.0 {
+            continue;
+        }
+        any = true;
+        shared += w.secs / total;
+        let fastest = rates.iter().cloned().fold(0.0, f64::max);
+        longest = longest.max(w.secs / fastest);
+    }
+    any.then(|| shared.max(longest))
+}
+
+/// The current run of work without a break.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct Streak {
+    /// How long it's been going (or went), in seconds.
+    pub secs: u64,
+    pub converted: usize,
+    /// Video time converted, in seconds.
+    pub video_secs: f64,
+    /// Conversions per worker.
+    pub by_worker: BTreeMap<String, usize>,
+    /// Still going.
+    pub ongoing: bool,
+}
+
+/// A pause longer than this ends a streak.
+const BREAK: f64 = 15.0 * 60.0;
+
+/// The latest streak: conversions whose times overlap or follow each other within
+/// [`BREAK`]. `busy` says whether anything is converting right now; `started` is when the
+/// oldest job still running began, if that's known.
+pub fn streak(entries: &[Entry], now: u64, busy: bool, started: Option<u64>) -> Option<Streak> {
+    let mut spans: Vec<(f64, f64, &Entry)> = entries
+        .iter()
+        .map(|e| (e.started(), e.finished as f64, e))
+        .collect();
+    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // walk back from the latest conversion while the spans connect
+    let mut latest_end = f64::MIN;
+    let mut first = spans.len();
+    for (i, (_, end, _)) in spans.iter().enumerate().rev() {
+        if first == spans.len() {
+            first = i;
+            latest_end = *end;
+            continue;
+        }
+        let earliest_start = spans[first].0;
+        if *end + BREAK < earliest_start {
+            break;
+        }
+        first = i;
+        latest_end = latest_end.max(*end);
+    }
+    let now_f = now as f64;
+    let ongoing =
+        busy && (first == spans.len() || latest_end + BREAK >= now_f || started.is_some());
+    if first == spans.len() {
+        let since = started? as f64;
+        return Some(Streak {
+            secs: (now_f - since).max(0.0) as u64,
+            ongoing: true,
+            ..Default::default()
+        });
+    }
+    let mut s = Streak {
+        ongoing,
+        ..Default::default()
+    };
+    let mut since = spans[first].0;
+    if let Some(st) = started.filter(|_| ongoing) {
+        since = since.min(st as f64);
+    }
+    for (_, _, e) in &spans[first..] {
+        s.converted += 1;
+        s.video_secs += e.duration;
+        *s.by_worker.entry(e.worker.clone()).or_default() += 1;
+    }
+    let end = if ongoing { now_f } else { latest_end };
+    s.secs = (end - since).max(0.0) as u64;
+    Some(s)
+}
+
+/// `42s`, `3m 5s`, `2h 10m` or `1d 9h`.
+pub fn long_duration(secs: f64) -> String {
+    let s = secs.max(0.0) as u64;
+    if s >= 86_400 {
+        format!("{}d {}h", s / 86_400, s / 3600 % 24)
+    } else {
+        crate::report::duration(std::time::Duration::from_secs(s))
+    }
+}
+
+/// A conversion found in makeplay's log.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Logged {
+    pub finished: u64,
+    pub video: String,
+    pub profile: String,
+    /// `None` for conversions on the coordinator itself (and all older ones).
+    pub worker: Option<String>,
+    pub secs: f64,
+    pub output: String,
+}
+
+/// `42s`, `3m 5s`, `2h 10m`, `1d 9h` -> seconds.
+fn parse_duration(text: &str) -> Option<f64> {
+    let mut total = 0.0;
+    for part in text.split_whitespace() {
+        let (n, unit) = part.split_at(part.len().checked_sub(1)?);
+        let n: f64 = n.parse().ok()?;
+        total += n * match unit {
+            "s" => 1.0,
+            "m" => 60.0,
+            "h" => 3600.0,
+            "d" => 86_400.0,
+            _ => return None,
+        };
+    }
+    Some(total)
+}
+
+/// A conversion from a line of `journalctl -o short-unix` output for makeplay:
+/// `1766862858.123 host makeplay[1]: [1/3] tv/x.mkv: livingroom converted (on pc )in 18m 45s -> /out/x.mp4`
+pub fn parse_journal_line(line: &str) -> Option<Logged> {
+    let (ts, rest) = line.split_once(' ')?;
+    let finished = ts.parse::<f64>().ok()? as u64;
+    let message = rest.split_once("]: ")?.1;
+    let message = match message.strip_prefix('[') {
+        Some(m) => m.split_once("] ")?.1,
+        None => message,
+    };
+    let (label, done) = message.split_once(" converted ")?;
+    let (video, profile) = label.rsplit_once(": ")?;
+    let (worker, done) = match done.strip_prefix("on ") {
+        Some(d) => {
+            let (w, d) = d.split_once(' ')?;
+            (Some(w.to_owned()), d)
+        }
+        None => (None, done),
+    };
+    let (took, output) = done.strip_prefix("in ")?.split_once(" -> ")?;
+    Some(Logged {
+        finished,
+        video: video.to_owned(),
+        profile: profile.to_owned(),
+        worker,
+        secs: parse_duration(took)?,
+        output: output.trim().to_owned(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ANIME: Kind = Kind {
+        burn: true,
+        height: 1080,
+        hevc: false,
+    };
+    const PLAIN: Kind = Kind {
+        burn: false,
+        height: 720,
+        hevc: false,
+    };
+
+    fn entry(finished: u64, worker: &str, duration: f64, secs: f64, kind: Option<Kind>) -> Entry {
+        Entry {
+            finished,
+            video: format!("v{finished}"),
+            profile: "p".into(),
+            worker: worker.into(),
+            duration,
+            secs,
+            kind,
+        }
+    }
+
+    #[test]
+    fn speeds_follow_recent_work_per_kind() {
+        let h = [
+            entry(100, "pc", 1400.0, 1400.0, Some(ANIME)), // 1.0x
+            entry(200, "pc", 1400.0, 700.0, Some(ANIME)),  // 2.0x
+            entry(300, "pc", 1400.0, 350.0, Some(PLAIN)),  // 4.0x
+            entry(400, "server", 1400.0, 14000.0, Some(ANIME)), // 0.1x
+            entry(500, "server", 30.0, 10.0, None),        // a remux: ignored
+        ];
+        let s = Speeds::learn(&h);
+        // 1.0, then 2.0 weighted in: 1.0 + 0.3 * 1.0
+        assert!((s.speed("pc", ANIME).unwrap() - 1.3).abs() < 1e-9);
+        assert!((s.speed("pc", PLAIN).unwrap() - 4.0).abs() < 1e-9);
+        // a kind it hasn't done: its overall speed
+        let hevc = Kind {
+            hevc: true,
+            ..PLAIN
+        };
+        assert!((s.speed("server", hevc).unwrap() - 0.1).abs() < 1e-9);
+        assert_eq!(s.speed("laptop", ANIME), None);
+        assert!(s.knows("pc") && !s.knows("laptop"));
+    }
+
+    #[test]
+    fn estimates_share_work_by_speed() {
+        let h = [
+            entry(1, "pc", 100.0, 100.0, Some(ANIME)),      // 1x
+            entry(2, "server", 100.0, 1000.0, Some(ANIME)), // 0.1x
+        ];
+        let s = Speeds::learn(&h);
+        let job = |secs: f64, on: Option<&str>| Work {
+            secs,
+            kind: ANIME,
+            on: on.map(String::from),
+        };
+        // 11 episodes of 1100 s between 1.1x: 11000 s
+        let work: Vec<Work> = (0..11).map(|_| job(1100.0, None)).collect();
+        let both = estimate(&work, &["pc", "server"], &s).unwrap();
+        assert!((both - 11000.0).abs() < 1e-6, "{both}");
+        let server = estimate(&work, &["server"], &s).unwrap();
+        assert!((server - 121_000.0).abs() < 1e-6, "{server}");
+        // one long piece can't go faster than on the fastest worker
+        let one = estimate(&[job(1100.0, None)], &["pc", "server"], &s).unwrap();
+        assert!((one - 1100.0).abs() < 1e-6, "{one}");
+        // running on the slow server, it stays there
+        let pinned = estimate(&[job(1100.0, Some("server"))], &["pc", "server"], &s).unwrap();
+        assert!((pinned - 11000.0).abs() < 1e-6, "{pinned}");
+        // nobody with a known speed
+        assert_eq!(estimate(&work, &["laptop"], &s), None);
+    }
+
+    #[test]
+    fn streaks() {
+        let h = [
+            entry(1_000, "here", 100.0, 500.0, None), // long ago
+            entry(100_000, "pc", 1400.0, 1000.0, Some(ANIME)), // 99_000..100_000
+            entry(101_000, "server", 1400.0, 5000.0, Some(ANIME)), // 96_000..101_000, overlaps
+            entry(101_500, "pc", 1400.0, 1000.0, Some(ANIME)), // starts 100_500
+            entry(102_900, "pc", 1400.0, 700.0, Some(ANIME)), // starts 102_200, after a 700 s gap
+        ];
+        let s = streak(&h, 103_000, false, None).unwrap();
+        assert_eq!(s.converted, 4);
+        assert_eq!(s.secs, 102_900 - 96_000);
+        assert_eq!(s.by_worker["pc"], 3);
+        assert!(!s.ongoing);
+        assert!((s.video_secs - 5600.0).abs() < 1e-9);
+        // still busy, with a job running since 102_950
+        let s = streak(&h, 104_000, true, Some(102_950)).unwrap();
+        assert!(s.ongoing);
+        assert_eq!(s.secs, 104_000 - 96_000);
+        // nothing finished yet, but busy
+        let s = streak(&[], 500, true, Some(200)).unwrap();
+        assert_eq!((s.secs, s.converted), (300, 0));
+        assert_eq!(streak(&[], 500, false, None), None);
+    }
+
+    #[test]
+    fn history_file_round_trip() {
+        let p = std::env::temp_dir().join(format!("makeplay-history-{}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        append(&p, &entry(2, "pc", 1.0, 1.0, Some(ANIME))).unwrap();
+        append(&p, &entry(1, "pc", 1.0, 1.0, None)).unwrap();
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&p)
+            .unwrap()
+            .write_all(b"not json\n")
+            .unwrap();
+        let mut h = load(&p);
+        assert_eq!(h.iter().map(|e| e.finished).collect::<Vec<_>>(), [1, 2]);
+        save(&p, &mut h).unwrap();
+        assert_eq!(load(&p).len(), 2);
+        std::fs::remove_file(&p).unwrap();
+    }
+
+    #[test]
+    fn long_durations() {
+        assert_eq!(long_duration(42.0), "42s");
+        assert_eq!(long_duration(7800.0), "2h 10m");
+        assert_eq!(long_duration(118_800.0), "1d 9h");
+    }
+
+    #[test]
+    fn journal_lines() {
+        let l = parse_journal_line(
+            "1766862858.519716 paipserver makeplay[3161882]: [1/3] tv/South Park/S26/South Park - S26E04 - Deep Learning: Part 1 WEBRip-720p.mkv: livingroom converted in 18m 45s -> /srv/data/devices/rp3/tv/x.mp4",
+        )
+        .unwrap();
+        assert_eq!(l.finished, 1_766_862_858);
+        assert_eq!(
+            l.video,
+            "tv/South Park/S26/South Park - S26E04 - Deep Learning: Part 1 WEBRip-720p.mkv"
+        );
+        assert_eq!((l.profile.as_str(), l.worker), ("livingroom", None));
+        assert_eq!(l.secs, 1125.0);
+        assert_eq!(l.output, "/srv/data/devices/rp3/tv/x.mp4");
+        let l = parse_journal_line(
+            "1767000000.1 host makeplay[9]: tv/a.mkv: livingroom converted on pc in 2h 10m -> /o/a.mp4",
+        )
+        .unwrap();
+        assert_eq!((l.worker.as_deref(), l.secs), (Some("pc"), 7800.0));
+        for other in [
+            "1767000000.1 host makeplay[9]: [2/453] movies/Clue.mkv: livingroom subtitles updated in 7m 47s -> /o/c.mkv",
+            "1767000000.1 host makeplay[9]: tv/a.mkv: livingroom: converting on pc",
+            "1767000000.1 host systemd[1]: Started makeplay.service",
+            "-- Boot 1234 --",
+        ] {
+            assert_eq!(parse_journal_line(other), None, "{other}");
+        }
+    }
+}

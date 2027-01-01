@@ -72,3 +72,76 @@ fn the_config_is_found() {
     assert!(out.contains("nonexistent-local-library"), "{out}");
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn history_is_imported_from_the_journal() {
+    let has_ffmpeg = Command::new("ffmpeg").arg("-version").output().is_ok();
+    if !has_ffmpeg {
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("makeplay-import-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let lib = root.join("lib");
+    std::fs::create_dir_all(lib.join("tv")).unwrap();
+    std::fs::create_dir_all(root.join("out/tv")).unwrap();
+    let make = |path: &Path, size: &str| {
+        let ok = Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+            .arg(format!("testsrc2=s={size}:r=25:d=3"))
+            .args(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
+            .arg(path)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+    };
+    make(&lib.join("tv/a.mkv"), "1280x720");
+    make(&root.join("out/tv/a.mp4"), "640x360");
+    std::fs::write(
+        root.join("makeplay.toml"),
+        "library = \"lib\"\n[profiles.small]\noutput_dir = \"../out\"\ndevice = { containers = [\"mp4\"], video = [{ codec = \"h264\", max_level = \"3.0\", max_bit_depth = 8, modes = [{ max_width = 640, max_height = 480, max_fps = 30 }] }], audio = [] }\n",
+    )
+    .unwrap();
+    let out = root.join("out/tv/a.mp4").display().to_string();
+    let journal = format!(
+        "-- Boot 1 --\n\
+         1766862000.5 host makeplay[1]: [1/2] tv/a.mkv: small transcode ...\n\
+         1766862858.5 host makeplay[1]: [1/2] tv/a.mkv: small converted in 3m 0s -> {out}\n\
+         1766869999.5 host makeplay[1]: tv/gone.mkv: small converted on pc in 2h 10m -> /nonexistent/gone.mp4\n"
+    );
+    let import = || {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_makeplay"))
+            .args(["-c", "makeplay.toml", "history", "import"])
+            .current_dir(&root)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        use std::io::Write;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(journal.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let first = import();
+    assert!(first.contains("added 1 conversions"), "{first}");
+    assert!(first.contains("1 skipped: output gone"), "{first}");
+    // importing again adds nothing
+    let again = import();
+    assert!(
+        again.contains("added 0 conversions") && again.contains("1 already there"),
+        "{again}"
+    );
+    let history = std::fs::read_to_string(root.join("history.jsonl")).unwrap();
+    let e: serde_json::Value = serde_json::from_str(history.trim()).unwrap();
+    assert_eq!(e["finished"], 1_766_862_858u64);
+    assert_eq!(e["worker"], "here");
+    assert_eq!(e["secs"], 180.0);
+    assert!((e["duration"].as_f64().unwrap() - 3.0).abs() < 0.1, "{e}");
+    assert_eq!(e["kind"]["height"], 720);
+    std::fs::remove_dir_all(&root).unwrap();
+}

@@ -58,6 +58,7 @@ struct RawConfig {
     #[serde(default)]
     profiles: BTreeMap<String, RawProfile>,
     coordinator: Option<RawCoordinator>,
+    history: Option<PathBuf>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -176,6 +177,8 @@ pub struct Config {
     pub profiles: Vec<Profile>,
     /// Hand conversions to workers too (watch mode only).
     pub coordinator: Option<Coordinator>,
+    /// The record of finished conversions (ADR-0015).
+    pub history: PathBuf,
 }
 
 /// `[coordinator]`: let other machines convert (ADR-0012).
@@ -352,10 +355,14 @@ impl Config {
                 )?),
             }),
         };
+        let history = base.join(expand_home(
+            raw.history.as_deref().unwrap_or(Path::new("history.jsonl")),
+        )?);
         Ok(Config {
             library,
             profiles,
             coordinator,
+            history,
         })
     }
 }

@@ -21,3 +21,4 @@ record that supersedes the old one. Copy [`template.md`](template.md) to
 | [0012](0012-workers.md) | Workers: other machines convert over HTTP while they're online | Accepted |
 | [0013](0013-removing-outputs-of-gone-videos.md) | Removing outputs of videos that are gone | Accepted |
 | [0014](0014-checking-fonts-and-encoders.md) | Checking fonts and encoders | Accepted |
+| [0015](0015-history-and-estimates.md) | A history of conversions, for estimates | Accepted |

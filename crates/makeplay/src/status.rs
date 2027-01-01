@@ -1,12 +1,19 @@
 //! `makeplay status`: where the library stands, and what the coordinator is doing.
 
+use crate::analyze::analyze;
 use crate::config::Config;
 use crate::coordinator::read_token;
+use crate::history::{
+    self, HERE, Kind, Speeds, Streak, Work, estimate as estimate_time, long_duration,
+};
 use crate::library;
 use crate::pool::{JobStatus, Status};
 use crate::report::duration;
+use crate::run::SourceId;
 use crate::run::{Record, record};
+use makeplay_plan::Decision;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -33,6 +40,146 @@ pub struct Summary {
     pub coordinator: Option<Status>,
     /// Why there's nothing from the coordinator, if it's configured.
     pub coordinator_error: Option<String>,
+    /// How long the rest will take.
+    pub estimate: Estimate,
+    /// How long it's been going.
+    pub streak: Option<Streak>,
+}
+
+/// How long converting what's to do will take.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Estimate {
+    /// Videos (per profile) still to convert, and their length in seconds.
+    pub to_convert: usize,
+    pub video_secs: f64,
+    /// The workers counted, and how long they need together, in seconds.
+    pub workers: Vec<String>,
+    pub together_secs: Option<f64>,
+    /// How long each would need alone.
+    pub alone_secs: Vec<(String, Option<f64>)>,
+    /// Workers with no conversions in the history yet.
+    pub unmeasured: Vec<String>,
+}
+
+/// What the header probe of a to-do video found, kept until the video changes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Cached {
+    source: SourceId,
+    duration: f64,
+    /// Needs converting (not just linking).
+    convert: bool,
+    kind: Option<Kind>,
+}
+
+/// Length and kind of work of to-do videos, probing (headers only) those not yet known.
+fn lookups(config: &Config, todo: &[(String, String)]) -> BTreeMap<String, Cached> {
+    let file = config.history.with_file_name("estimates.json");
+    let mut cache: BTreeMap<String, Cached> = std::fs::read_to_string(&file)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    let key = |profile: &str, video: &str| format!("{profile}\t{video}");
+    let mut changed = false;
+    for (video, profile) in todo {
+        let path = config.library.join(video);
+        let Ok(id) = SourceId::of(&path) else {
+            continue;
+        };
+        if cache
+            .get(&key(profile, video))
+            .is_some_and(|c| c.source == id)
+        {
+            continue;
+        }
+        let Ok(v) = analyze(config, &path) else {
+            continue;
+        };
+        let duration = v.probe.format.duration.unwrap_or(0.0);
+        for a in &v.profiles {
+            let (convert, kind) = match &a.decision {
+                Ok(Decision::Convert(plan)) => (true, Kind::of(&v, plan)),
+                _ => (false, None),
+            };
+            cache.insert(
+                key(&a.profile.name, video),
+                Cached {
+                    source: id.clone(),
+                    duration,
+                    convert,
+                    kind,
+                },
+            );
+        }
+        changed = true;
+    }
+    // forget videos that are no longer to do
+    let wanted: std::collections::BTreeSet<String> = todo.iter().map(|(v, p)| key(p, v)).collect();
+    let before = cache.len();
+    cache.retain(|k, _| wanted.contains(k));
+    if changed || cache.len() != before {
+        let _ = std::fs::write(&file, serde_json::to_string(&cache).expect("serializes"));
+    }
+    cache
+}
+
+/// The work left and how long it'll take, from the to-do records, the coordinator's
+/// running jobs and the history.
+fn estimate(
+    config: &Config,
+    profiles: &[ProfileSummary],
+    coordinator: Option<&Status>,
+    speeds: &Speeds,
+) -> Estimate {
+    let todo: Vec<(String, String)> = profiles
+        .iter()
+        .flat_map(|p| p.todo.iter().map(|(v, _)| (v.clone(), p.name.clone())))
+        .collect();
+    let cache = lookups(config, &todo);
+    let mut e = Estimate::default();
+    let mut work = Vec::new();
+    for (video, profile) in &todo {
+        let Some(c) = cache.get(&format!("{profile}\t{video}")) else {
+            continue;
+        };
+        if !c.convert {
+            continue;
+        }
+        e.to_convert += 1;
+        e.video_secs += c.duration;
+        let Some(kind) = c.kind else { continue }; // a remux: seconds
+        let label = format!("{video}: {profile}");
+        let running = coordinator.and_then(|s| s.running.iter().find(|j| j.label == label));
+        let left = running
+            .and_then(|j| j.percent)
+            .map_or(c.duration, |p| c.duration * (1.0 - p / 100.0));
+        work.push(Work {
+            secs: left,
+            kind,
+            on: running.and_then(|j| j.on.clone()),
+        });
+    }
+    // the workers doing the work now
+    let mut workers: Vec<String> = match coordinator {
+        Some(s) => s.workers.iter().map(|w| w.name.clone()).collect(),
+        None => Vec::new(),
+    };
+    let here = config.coordinator.as_ref().is_none_or(|c| c.local_jobs > 0);
+    if here {
+        workers.push(HERE.to_owned());
+    }
+    let (known, unknown): (Vec<String>, Vec<String>) =
+        workers.into_iter().partition(|w| speeds.knows(w));
+    e.unmeasured = unknown;
+    let names: Vec<&str> = known.iter().map(String::as_str).collect();
+    e.together_secs = estimate_time(&work, &names, speeds);
+    if known.len() > 1 {
+        e.alone_secs = known
+            .iter()
+            .map(|w| (w.clone(), estimate_time(&work, &[w.as_str()], speeds)))
+            .collect();
+    }
+    e.workers = known;
+    e
 }
 
 /// Read every video's records (no probing) and ask the coordinator.
@@ -50,7 +197,7 @@ pub fn summarize(config: &Config) -> Result<Summary, String> {
             .display()
             .to_string()
     };
-    let profiles = config
+    let profiles: Vec<ProfileSummary> = config
         .profiles
         .iter()
         .map(|p| {
@@ -75,12 +222,24 @@ pub fn summarize(config: &Config) -> Result<Summary, String> {
         Some(Ok(s)) => (Some(s), None),
         Some(Err(e)) => (None, Some(e)),
     };
+    let entries = history::load(&config.history);
+    let speeds = Speeds::learn(&entries);
+    let estimate = estimate(config, &profiles, coordinator.as_ref(), &speeds);
+    let now = history::now();
+    let running = coordinator.as_ref().map(|s| &s.running[..]).unwrap_or(&[]);
+    let started = running
+        .iter()
+        .map(|j| now.saturating_sub(j.elapsed_secs))
+        .min();
+    let streak = history::streak(&entries, now, !running.is_empty(), started);
     Ok(Summary {
         library: config.library.clone(),
         videos: videos.len(),
         profiles,
         coordinator,
         coordinator_error,
+        estimate,
+        streak,
     })
 }
 
@@ -141,6 +300,85 @@ fn short(label: &str, profiles: usize, width: usize) -> String {
     } else {
         let cut: String = text.chars().take(width.saturating_sub(1)).collect();
         format!("{cut}…")
+    }
+}
+
+/// `a`, `a and b`, `a, b and c`
+fn and_list(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+fn worker_name(w: &str) -> String {
+    if w == HERE {
+        "this machine".into()
+    } else {
+        w.to_owned()
+    }
+}
+
+fn render_estimate(out: &mut String, e: &Estimate, streak: Option<&Streak>) {
+    if e.to_convert > 0 {
+        let _ = writeln!(
+            out,
+            "\nleft to convert: {} ({} of video)",
+            e.to_convert,
+            long_duration(e.video_secs)
+        );
+        let names: Vec<String> = e.workers.iter().map(|w| worker_name(w)).collect();
+        match e.together_secs {
+            Some(t) => {
+                let mut line = format!("  ~{} with {}", long_duration(t), and_list(&names));
+                let alone: Vec<String> = e
+                    .alone_secs
+                    .iter()
+                    .filter_map(|(w, t)| {
+                        t.map(|t| format!("{} ~{}", worker_name(w), long_duration(t)))
+                    })
+                    .collect();
+                if !alone.is_empty() {
+                    line.push_str(&format!("   (alone: {})", alone.join(", ")));
+                }
+                let _ = writeln!(out, "{line}");
+            }
+            None => {
+                let _ = writeln!(out, "  no estimate yet: no conversions measured");
+            }
+        }
+        if !e.unmeasured.is_empty() {
+            let names: Vec<String> = e.unmeasured.iter().map(|w| worker_name(w)).collect();
+            let _ = writeln!(
+                out,
+                "  not counted yet (no conversions measured): {}",
+                and_list(&names)
+            );
+        }
+    }
+    if let Some(s) = streak {
+        let by: Vec<String> = s
+            .by_worker
+            .iter()
+            .map(|(w, n)| format!("{} {n}", worker_name(w)))
+            .collect();
+        let what = if s.converted == 0 {
+            "nothing finished yet".to_owned()
+        } else {
+            format!(
+                "{} converted, {} of video ({})",
+                s.converted,
+                long_duration(s.video_secs),
+                by.join(", ")
+            )
+        };
+        let when = if s.ongoing {
+            "busy for"
+        } else {
+            "last busy for"
+        };
+        let _ = writeln!(out, "{when} {}: {what}", long_duration(s.secs as f64));
     }
 }
 
@@ -215,6 +453,8 @@ pub fn render(s: &Summary, failed: bool, todo: bool) -> String {
             }
         }
     }
+
+    render_estimate(&mut out, &s.estimate, s.streak.as_ref());
 
     if let Some(e) = &s.coordinator_error {
         let _ = writeln!(out, "\ncoordinator: {e}");
@@ -375,6 +615,8 @@ mod tests {
                 waiting: vec!["tv/S/E3.mkv: livingroom".into()],
             }),
             coordinator_error: None,
+            estimate: Estimate::default(),
+            streak: None,
         };
         let text = render(&s, true, false);
         let expected = "\
@@ -396,5 +638,36 @@ problems
   server   Arial falls back to DejaVu Sans
 ";
         assert_eq!(text, expected, "\n{text}");
+    }
+
+    #[test]
+    fn rendering_estimates() {
+        let mut out = String::new();
+        let e = Estimate {
+            to_convert: 93,
+            video_secs: 37.0 * 3600.0,
+            workers: vec!["pc".into(), "server".into()],
+            together_secs: Some(33.0 * 3600.0),
+            alone_secs: vec![
+                ("pc".into(), Some(38.0 * 3600.0)),
+                ("server".into(), Some(122.0 * 3600.0)),
+            ],
+            unmeasured: vec!["laptop".into()],
+        };
+        let streak = Streak {
+            secs: 74 * 3600,
+            converted: 41,
+            video_secs: 16.0 * 3600.0 + 300.0,
+            by_worker: [("pc".to_string(), 29), (HERE.to_string(), 12)].into(),
+            ongoing: true,
+        };
+        render_estimate(&mut out, &e, Some(&streak));
+        let expected = "
+left to convert: 93 (1d 13h of video)
+  ~1d 9h with pc and server   (alone: pc ~1d 14h, server ~5d 2h)
+  not counted yet (no conversions measured): laptop
+busy for 3d 2h: 41 converted, 16h 5m of video (this machine 12, pc 29)
+";
+        assert_eq!(out, expected, "\n{out}");
     }
 }
