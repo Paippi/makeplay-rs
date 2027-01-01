@@ -78,6 +78,12 @@ encode = {{ crf = 35, preset = "ultrafast" }}
     for e in ["a", "z"] {
         ffmpeg(&lib.join(format!("show/{e}.mkv")));
     }
+    // a subtitle file, for prioritize later
+    std::fs::write(
+        lib.join("show/a.en.srt"),
+        "1\n00:00:00,000 --> 00:00:01,000\nHi\n",
+    )
+    .unwrap();
     let (ok, log) = makeplay(&root, &["run"]);
     assert!(ok && log.contains("2 linked or converted"), "{log}");
 
@@ -90,6 +96,9 @@ encode = {{ crf = 35, preset = "ultrafast" }}
     assert!(!ok && log.contains("isn't in the library"), "{log}");
     let (ok, log) = makeplay(&root, &["prioritize", "show/nothing.mkv"]);
     assert!(!ok, "{log}");
+    std::fs::write(lib.join("notes.txt"), "").unwrap();
+    let (ok, log) = makeplay(&root, &["prioritize", "notes.txt"]);
+    assert!(!ok && log.contains("no videos given"), "{log}");
 
     let mut watch = Command::new(env!("CARGO_BIN_EXE_makeplay"))
         .args(["-c", "makeplay.toml", "watch", "--settle", "1"])
@@ -116,9 +125,13 @@ encode = {{ crf = 35, preset = "ultrafast" }}
     wait_for(&lines, "show/a.mkv: small converted");
     assert!(out.join("show/a.mp4").exists());
 
-    // prioritize (a folder, relative to the library): the running watch takes the file
-    let (ok, log) = makeplay(&root, &["prioritize", "show"]);
-    assert!(ok && log.contains("next: show"), "{log}");
+    // prioritize (a folder, relative to the library): the running watch takes the file.
+    // A shell glob like *a* also matches subtitle files: they stand for their video.
+    let (ok, log) = makeplay(
+        &root,
+        &["prioritize", "show/a.mkv", "show/a.en.srt", "show"],
+    );
+    assert!(ok && log.matches("next: show/a.mkv").count() == 1, "{log}");
     let file = root.join("prioritize");
     for _ in 0..50 {
         if !file.exists() {
