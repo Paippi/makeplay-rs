@@ -10,6 +10,8 @@ commit it was built from.
 - `makeplay status` shows what's next up: jobs waiting for a worker, then the first
   videos in the watch mode's queue that need work, so you can see `makeplay prioritize`
   take effect (#29).
+- Priorities from `makeplay prioritize` last until each video is done, across restarts
+  of the coordinator and workers that stop mid-job (#30).
 
 ## 0.2.0 – 2027-01-01
 

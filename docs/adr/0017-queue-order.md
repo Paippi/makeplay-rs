@@ -37,7 +37,11 @@ work beyond a quick check.
 
 **`makeplay prioritize <videos or folders>`** puts videos at the front by hand. It
 appends their paths to `prioritize` next to the configuration; the watch takes the file
-within a second. A file rather than an HTTP call: it works without a `[coordinator]`
+within a second (renaming it first, so lines appended meanwhile aren't lost) and keeps
+the videos in `prioritized` until each one's run has finished: its output uploaded and
+recorded, or failed. Not when a worker gets the job, since a worker can stop or its
+machine go offline mid-job. At startup, `prioritized` goes to the front of the queue
+before anything else, so a restart keeps the order. A file rather than an HTTP call: it works without a `[coordinator]`
 and needs no token, and only someone who can write the configuration's folder can use
 it.
 

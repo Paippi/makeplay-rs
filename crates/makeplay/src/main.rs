@@ -3,10 +3,11 @@ use makeplay::analyze::analyze;
 use makeplay::config::Config;
 use makeplay::coordinator::{self, read_token};
 use makeplay::pool::Pool;
+use makeplay::priority::{self, Priorities};
 use makeplay::queue::Queue;
 use makeplay::report::duration;
 use makeplay::run::{Adopted, Outcome, RunOptions, adopt_video, run_video};
-use makeplay::watch::{WatchOptions, priority_file, remove_partials, watch};
+use makeplay::watch::{WatchOptions, remove_partials, state_dir, watch};
 use makeplay::worker::WorkerOptions;
 use makeplay::{library, prune, report};
 use makeplay_plan::Decision;
@@ -279,6 +280,7 @@ fn main() -> ExitCode {
                 pool: Some(&pool),
             };
             let queue = Arc::new(Queue::default());
+            let priorities = Priorities::open(&state_dir(&config));
             let (q, library) = (Arc::clone(&queue), config.library.clone());
             pool.set_next_up(move || {
                 q.next_up(5)
@@ -287,8 +289,8 @@ fn main() -> ExitCode {
                     .collect()
             });
             std::thread::scope(|scope| {
-                scope.spawn(|| dispatch(&config, run_opts, &pool, &queue));
-                let result = watch(&config, opts, &queue, |paths| {
+                scope.spawn(|| dispatch(&config, run_opts, &pool, &queue, &priorities));
+                let result = watch(&config, opts, &queue, &priorities, |paths| {
                     for path in paths {
                         prune_path(&config, path, false, false);
                     }
@@ -334,7 +336,13 @@ fn videos(config: &Config, files: Vec<PathBuf>) -> Result<Vec<PathBuf>, ()> {
 
 /// Look at the videos in `queue` as they come, side by side up to the pool's capacity,
 /// forever (the watch mode).
-fn dispatch(config: &Config, opts: RunOptions, pool: &Pool, queue: &Queue) {
+fn dispatch(
+    config: &Config,
+    opts: RunOptions,
+    pool: &Pool,
+    queue: &Queue,
+    priorities: &Priorities,
+) {
     let running = AtomicUsize::new(0);
     std::thread::scope(|scope| {
         loop {
@@ -353,6 +361,9 @@ fn dispatch(config: &Config, opts: RunOptions, pool: &Pool, queue: &Queue) {
             };
             scope.spawn(move || {
                 process_one(config, opts, &file, &prefix);
+                // done (or failed): only now is a priority used up, not when a worker
+                // got the job, as workers can stop
+                priorities.finished(&file);
                 running.fetch_sub(1, Ordering::SeqCst);
             });
         }
@@ -386,7 +397,7 @@ fn prioritize(config: &Config, paths: Vec<PathBuf>) -> ExitCode {
             }
         }
     }
-    let file = priority_file(config);
+    let file = priority::inbox(&state_dir(config));
     let text: String = found.iter().map(|p| format!("{}\n", p.display())).collect();
     let written = std::fs::OpenOptions::new()
         .create(true)
@@ -403,7 +414,7 @@ fn prioritize(config: &Config, paths: Vec<PathBuf>) -> ExitCode {
             p.strip_prefix(&config.library).unwrap_or(p).display()
         );
     }
-    println!("(taken by the running `makeplay watch` within a second)");
+    println!("(taken by the running `makeplay watch` within a second, and kept until done)");
     ExitCode::SUCCESS
 }
 
