@@ -168,7 +168,13 @@ pub fn run_video<'a>(
     opts: RunOptions,
     mut on_start: impl FnMut(&Analysis<'a>),
 ) -> Result<Vec<(&'a str, Outcome)>, String> {
-    run(config, video, opts, &mut on_start, true)
+    loop {
+        match run(config, video, opts, &mut on_start, true) {
+            // a job from before a restart made the output meanwhile: decide again
+            Err(e) if e == crate::pool::SUPERSEDED => continue,
+            result => return result,
+        }
+    }
 }
 
 fn run<'a>(
@@ -400,6 +406,10 @@ fn run<'a>(
                 })
             }
         };
+        if matches!(&result, Err(e) if e == crate::pool::SUPERSEDED) {
+            // nothing to record: the job from before the restart did (run_video looks again)
+            return Err(crate::pool::SUPERSEDED.into());
+        }
         let subtitles = match &result {
             Ok(Outcome::LinkedWithSubtitles { subtitles, .. }) => Some(subtitles.clone()),
             _ => None,

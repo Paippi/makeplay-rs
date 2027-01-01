@@ -13,6 +13,10 @@ commit it was built from.
   twice (#35).
 - Videos whose jobs are carried on from before a restart are taken from the queue first,
   and until then their jobs count as busy slots, so no extra job waits for a worker (#35).
+- If a video's run made its own job anyway (its subtitle files changed meanwhile) and
+  the job from before the restart finishes first, the run looks at the video again
+  instead of converting it: only unused subtitle files changed means the result is kept,
+  a changed burned subtitle means converting again (#35).
 
 ## 0.2.5 – 2027-01-02
 

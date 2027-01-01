@@ -61,7 +61,16 @@ struct Entry {
     live: SharedLive,
     /// What the worker warned about its result.
     warnings: Vec<String>,
+    /// A job from before a restart made the same output while this one was waiting: its
+    /// run looks at the video again instead ([`SUPERSEDED`]).
+    superseded: bool,
 }
+
+/// [`Pool::convert`]'s error when a job from before a restart (carried on by a worker)
+/// made the job's output while it waited. Its run decides again from what's recorded
+/// now: the result may be all it needed (only unused subtitle files changed meanwhile),
+/// or not (the subtitles it burns changed).
+pub const SUPERSEDED: &str = "a job from before the restart made this output meanwhile";
 
 impl Entry {
     fn new(job: Job, state: State, owned: bool) -> Self {
@@ -75,6 +84,7 @@ impl Entry {
             started: None,
             live: SharedLive::default(),
             warnings: Vec::new(),
+            superseded: false,
         }
     }
 
@@ -563,6 +573,14 @@ impl Pool {
             };
             let entry = inner.jobs.get_mut(&id).expect("only removed here");
             match entry.state.clone() {
+                State::Waiting if entry.superseded => {
+                    (self.log)(&format!(
+                        "{}: made by the job from before the restart; looking again",
+                        entry.job.spec.label
+                    ));
+                    inner.jobs.remove(&id);
+                    return Err(SUPERSEDED.into());
+                }
                 State::Waiting if here_free && (entry.here_only || !worker_can) => {
                     entry.state = State::Here;
                     entry.start();
@@ -823,6 +841,19 @@ impl Pool {
                     }),
                     None => Err("no way to finish this job".into()),
                 };
+                if result.is_ok() {
+                    // a run that made its own job for the same output, still waiting for a
+                    // worker, looks at the video again rather than converting it twice
+                    for e in inner.jobs.values_mut() {
+                        let same_output = matches!(
+                            (&e.job.finish, &job.finish),
+                            (Some(a), Some(b)) if a.output == b.output
+                        );
+                        if e.owned && same_output && matches!(e.state, State::Waiting) {
+                            e.superseded = true;
+                        }
+                    }
+                }
                 match &result {
                     Ok(()) => (self.log)(&format!(
                         "{}: converted on {worker} (finished after a restart)",
@@ -1157,6 +1188,43 @@ mod tests {
         let mut y = with(&[]);
         y.finish.as_mut().unwrap().state = r#"{"source": {"ino": 1}, "plan_key": "q"}"#.into();
         assert!(!x.same_work(&y));
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_waiting_job_is_superseded_by_a_restored_one_for_the_same_output() {
+        let d = dir("superseded");
+        let jobs = d.join("jobs");
+        let with = |source: u64| {
+            let mut j = finishing_job(&d);
+            j.finish.as_mut().unwrap().state =
+                format!(r#"{{"source": {{"ino": {source}}}, "plan_key": "p"}}"#);
+            j
+        };
+        let before = Arc::new(restart(&jobs, LEASE));
+        let b = Arc::clone(&before);
+        let job = with(1);
+        std::thread::spawn(move || b.convert(job));
+        let offer = before
+            .worker_next("pc", &[], Duration::from_secs(5))
+            .unwrap();
+
+        // after the restart, a subtitle file appeared: the run's job is other work, and
+        // waits, as the only worker is busy with the old one
+        let after = Arc::new(restart(&jobs, LEASE));
+        let a = Arc::clone(&after);
+        let job = with(2);
+        let run = std::thread::spawn(move || a.convert(job));
+        while after.lock().jobs.len() < 2 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        upload(&after, offer.lease).unwrap();
+        assert_eq!(run.join().unwrap().map(|c| c.by), Err(SUPERSEDED.into()));
+        assert!(
+            d.join("final.wav").exists(),
+            "the old job's output is in place"
+        );
+        assert!(after.lock().jobs.is_empty());
         let _ = std::fs::remove_dir_all(d);
     }
 
