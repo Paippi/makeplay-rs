@@ -79,10 +79,15 @@ struct Cached {
     kind: Option<Kind>,
     /// Changed only in subtitle files its output doesn't use (a conversion), or only in
     /// subtitle files (a link, which is redone in a moment): it keeps its output.
-    /// `None` in caches from before this was kept (probed again).
     #[serde(default)]
     keeps_output: Option<bool>,
+    /// What's worked out changes between versions; an entry of another is probed again.
+    #[serde(default)]
+    version: u32,
 }
+
+/// Bump when `Cached` is worked out differently.
+const CACHE_VERSION: u32 = 2;
 
 /// Length and kind of work of to-do videos, probing (headers only) those not yet known.
 fn lookups(config: &Config, todo: &[(String, String)]) -> BTreeMap<String, Cached> {
@@ -100,7 +105,7 @@ fn lookups(config: &Config, todo: &[(String, String)]) -> BTreeMap<String, Cache
         };
         if cache
             .get(&key(profile, video))
-            .is_some_and(|c| c.source == id && c.keeps_output.is_some())
+            .is_some_and(|c| c.source == id && c.version == CACHE_VERSION)
         {
             continue;
         }
@@ -129,6 +134,7 @@ fn lookups(config: &Config, todo: &[(String, String)]) -> BTreeMap<String, Cache
                     convert,
                     kind,
                     keeps_output: Some(keeps_output),
+                    version: CACHE_VERSION,
                 },
             );
         }
