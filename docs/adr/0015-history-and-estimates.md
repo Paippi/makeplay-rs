@@ -41,7 +41,9 @@ and each alone. Workers without any measured conversion aren't counted, and are 
 
 **Time spent.** The current streak: conversions whose times overlap or follow each other
 within 15 minutes, extended to now while jobs run: how long, how many, how much video,
-per worker.
+per worker. And the totals over the whole history: conversions, video time, the real time
+during which anything was converting (overlaps counted once), and each worker's own
+conversion time (which together can exceed the real time, since workers run side by side).
 
 **Older conversions** can be added once from the journal
 (`journalctl --user -u makeplay -o short-unix | makeplay history import`): the log lines

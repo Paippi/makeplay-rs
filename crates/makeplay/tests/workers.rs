@@ -829,6 +829,10 @@ encode = {{ crf = 30, preset = "veryslow" }}
         out.contains("busy for") && out.contains(": 1 converted, 5m 0s of video (pc 1)"),
         "{out}"
     );
+    assert!(
+        out.contains("all time: 1 converted, 5m 0s of video, busy ") && out.contains("work: pc "),
+        "{out}"
+    );
 
     // a new video: estimated at the worker's measured speed
     std::fs::copy(lib.join("long.mkv"), lib.join("again.mkv")).unwrap();

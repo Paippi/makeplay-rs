@@ -4,7 +4,7 @@ use crate::analyze::analyze;
 use crate::config::Config;
 use crate::coordinator::read_token;
 use crate::history::{
-    self, HERE, Kind, Speeds, Streak, Work, estimate as estimate_time, long_duration,
+    self, HERE, Kind, Speeds, Streak, Totals, Work, estimate as estimate_time, long_duration,
 };
 use crate::library;
 use crate::pool::{JobStatus, Status};
@@ -44,6 +44,8 @@ pub struct Summary {
     pub estimate: Estimate,
     /// How long it's been going.
     pub streak: Option<Streak>,
+    /// Everything so far.
+    pub totals: Option<Totals>,
 }
 
 /// How long converting what's to do will take.
@@ -232,6 +234,14 @@ pub fn summarize(config: &Config) -> Result<Summary, String> {
         .map(|j| now.saturating_sub(j.elapsed_secs))
         .min();
     let streak = history::streak(&entries, now, !running.is_empty(), started);
+    let running_now: Vec<(String, u64)> = running
+        .iter()
+        .map(|j| {
+            let worker = j.on.clone().unwrap_or_else(|| HERE.into());
+            (worker, now.saturating_sub(j.elapsed_secs))
+        })
+        .collect();
+    let totals = history::totals(&entries, now, &running_now);
     Ok(Summary {
         library: config.library.clone(),
         videos: videos.len(),
@@ -240,6 +250,7 @@ pub fn summarize(config: &Config) -> Result<Summary, String> {
         coordinator_error,
         estimate,
         streak,
+        totals,
     })
 }
 
@@ -320,7 +331,12 @@ fn worker_name(w: &str) -> String {
     }
 }
 
-fn render_estimate(out: &mut String, e: &Estimate, streak: Option<&Streak>) {
+fn render_estimate(
+    out: &mut String,
+    e: &Estimate,
+    streak: Option<&Streak>,
+    totals: Option<&Totals>,
+) {
     if e.to_convert > 0 {
         let _ = writeln!(
             out,
@@ -379,6 +395,22 @@ fn render_estimate(out: &mut String, e: &Estimate, streak: Option<&Streak>) {
             "last busy for"
         };
         let _ = writeln!(out, "{when} {}: {what}", long_duration(s.secs as f64));
+    }
+    if let Some(t) = totals {
+        let mut work: Vec<(&String, &f64)> = t.work.iter().collect();
+        work.sort_by(|a, b| b.1.total_cmp(a.1));
+        let work: Vec<String> = work
+            .iter()
+            .map(|(w, secs)| format!("{} {}", worker_name(w), long_duration(**secs)))
+            .collect();
+        let _ = writeln!(
+            out,
+            "all time: {} converted, {} of video, busy {} in total; work: {}",
+            t.converted,
+            long_duration(t.video_secs),
+            long_duration(t.busy_secs),
+            work.join(", ")
+        );
     }
 }
 
@@ -454,7 +486,7 @@ pub fn render(s: &Summary, failed: bool, todo: bool) -> String {
         }
     }
 
-    render_estimate(&mut out, &s.estimate, s.streak.as_ref());
+    render_estimate(&mut out, &s.estimate, s.streak.as_ref(), s.totals.as_ref());
 
     if let Some(e) = &s.coordinator_error {
         let _ = writeln!(out, "\ncoordinator: {e}");
@@ -617,6 +649,7 @@ mod tests {
             coordinator_error: None,
             estimate: Estimate::default(),
             streak: None,
+            totals: None,
         };
         let text = render(&s, true, false);
         let expected = "\
@@ -661,12 +694,23 @@ problems
             by_worker: [("pc".to_string(), 29), (HERE.to_string(), 12)].into(),
             ongoing: true,
         };
-        render_estimate(&mut out, &e, Some(&streak));
+        let totals = Totals {
+            converted: 412,
+            video_secs: 6.0 * 86_400.0 + 3.0 * 3600.0,
+            busy_secs: 9.0 * 86_400.0 + 4.0 * 3600.0,
+            work: [
+                ("pc".to_string(), 2.0 * 86_400.0 + 6.0 * 3600.0),
+                ("server".to_string(), 8.0 * 86_400.0 + 20.0 * 3600.0),
+            ]
+            .into(),
+        };
+        render_estimate(&mut out, &e, Some(&streak), Some(&totals));
         let expected = "
 left to convert: 93 (1d 13h of video)
   ~1d 9h with pc and server   (alone: pc ~1d 14h, server ~5d 2h)
   not counted yet (no conversions measured): laptop
 busy for 3d 2h: 41 converted, 16h 5m of video (this machine 12, pc 29)
+all time: 412 converted, 6d 3h of video, busy 9d 4h in total; work: server 8d 20h, pc 2d 6h
 ";
         assert_eq!(out, expected, "\n{out}");
     }

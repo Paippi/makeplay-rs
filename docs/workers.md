@@ -92,6 +92,7 @@ livingroom -> /srv/data/devices/rp3
 left to convert: 93 (1d 13h of video)
   ~1d 9h with pc and server   (alone: pc ~1d 14h, server ~5d 2h)
 busy for 3d 2h: 41 converted, 16h 5m of video (pc 29, server 12)
+all time: 412 converted, 6d 3h of video, busy 9d 4h in total; work: server 8d 20h, pc 2d 6h
 
 workers
   pc          Fire Force - S01E04 - The Hero and the Princess        43%  ~12m 0s left

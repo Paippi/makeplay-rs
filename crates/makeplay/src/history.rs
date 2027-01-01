@@ -298,6 +298,56 @@ pub fn streak(entries: &[Entry], now: u64, busy: bool, started: Option<u64>) -> 
     Some(s)
 }
 
+/// Everything in the history, plus what's running now.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct Totals {
+    pub converted: usize,
+    /// Video time converted, in seconds.
+    pub video_secs: f64,
+    /// Real time during which at least one conversion ran, in seconds.
+    pub busy_secs: f64,
+    /// Each worker's conversion time, in seconds. Together they can exceed `busy_secs`,
+    /// since workers convert side by side.
+    pub work: BTreeMap<String, f64>,
+}
+
+/// Totals over `entries` and the jobs running now (worker and start time).
+pub fn totals(entries: &[Entry], now: u64, running: &[(String, u64)]) -> Option<Totals> {
+    if entries.is_empty() && running.is_empty() {
+        return None;
+    }
+    let mut t = Totals::default();
+    let mut spans: Vec<(f64, f64)> = Vec::new();
+    for e in entries {
+        t.converted += 1;
+        t.video_secs += e.duration;
+        *t.work.entry(e.worker.clone()).or_default() += e.secs;
+        spans.push((e.started(), e.finished as f64));
+    }
+    for (worker, started) in running {
+        let secs = now.saturating_sub(*started) as f64;
+        *t.work.entry(worker.clone()).or_default() += secs;
+        spans.push((*started as f64, now as f64));
+    }
+    // the length of their union
+    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut current: Option<(f64, f64)> = None;
+    for (start, end) in spans {
+        current = match current {
+            Some((s, e)) if start <= e => Some((s, e.max(end))),
+            Some((s, e)) => {
+                t.busy_secs += e - s;
+                Some((start, end))
+            }
+            None => Some((start, end)),
+        };
+    }
+    if let Some((s, e)) = current {
+        t.busy_secs += e - s;
+    }
+    Some(t)
+}
+
 /// `42s`, `3m 5s`, `2h 10m` or `1d 9h`.
 pub fn long_duration(secs: f64) -> String {
     let s = secs.max(0.0) as u64;
@@ -523,5 +573,23 @@ mod tests {
         ] {
             assert_eq!(parse_journal_line(other), None, "{other}");
         }
+    }
+
+    #[test]
+    fn totals_count_overlaps_once() {
+        let h = [
+            entry(1_000, "server", 100.0, 1_000.0, Some(ANIME)), // 0..1000
+            entry(1_500, "pc", 100.0, 1_000.0, Some(ANIME)),     // 500..1500
+            entry(10_000, "server", 50.0, 2_000.0, None),        // 8000..10000
+        ];
+        let t = totals(&h, 20_000, &[("pc".into(), 19_000)]).unwrap();
+        assert_eq!(t.converted, 3);
+        assert_eq!(t.video_secs, 250.0);
+        // 0..1500, 8000..10000 and the running 19000..20000
+        assert_eq!(t.busy_secs, 1_500.0 + 2_000.0 + 1_000.0);
+        assert_eq!(t.work["server"], 3_000.0);
+        assert_eq!(t.work["pc"], 2_000.0);
+        assert!(t.work.values().all(|w| *w <= t.busy_secs));
+        assert_eq!(totals(&[], 5, &[]), None);
     }
 }
