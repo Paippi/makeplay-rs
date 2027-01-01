@@ -1,0 +1,55 @@
+# Changelog
+
+Versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor version
+(0.x.0) may change the configuration, the files makeplay keeps, or the protocol between
+the coordinator and its workers; the notes say when. `makeplay --version` also names the
+commit it was built from.
+
+## 0.2.0 – 2027-01-01
+
+Other machines can convert, and the watch mode gets smarter about what to do and when.
+
+### Workers
+
+- `makeplay worker`: other machines convert for `makeplay watch` over HTTP while they're
+  online, with a shared token (ADR-0012). Connects and disconnects are logged (#12, #13).
+- Workers prepare subtitles and fonts themselves, downloading only what a job needs (#15).
+- Jobs carry on through a coordinator restart (#16), and a job that fails on one worker
+  is retried on another (#20).
+- Machines are checked for fonts (Arial and friends) and encoders; fonts replaced while
+  burning in subtitles are reported (#17, ADR-0014).
+- `docs/workers.md` and systemd drop-ins for priorities (#21).
+
+### Status and history
+
+- `makeplay status`: what's up to date, to do and failed, live progress of running jobs,
+  and estimates of the time left (#22, #23).
+- A history of conversions (`history.jsonl`) for estimates per machine, and
+  `makeplay history import` to fill it from the log (#24, ADR-0015).
+
+### Library
+
+- Outputs of videos that are gone (deleted, or upgraded under another name) are removed;
+  `makeplay prune` does it by hand (#14, ADR-0013).
+- A video is no longer redone when only subtitle files it doesn't use changed (#25).
+- A store of fonts from the library: fonts a release forgot are taken from the rest of
+  the show, and videos are redone when a missing font turns up (#26, ADR-0016).
+- The watch mode redoes deleted outputs first, then new videos, then changed ones;
+  `makeplay prioritize` puts videos first by hand (#27, ADR-0017).
+
+### Fixes and smaller changes
+
+- Attached fonts are extracted even when names repeat (#11).
+- Outputs left from an interrupted relink are cleaned up (#19).
+- The configuration is found in `~/.config/makeplay/` by default (#18).
+
+### Upgrading
+
+Workers and the coordinator must run the same protocol (version 2); update both.
+
+## 0.1.0
+
+The first version: planning (`makeplay plan`), linking and converting (`makeplay run`),
+the watch mode and its systemd service, subtitle updates without converting again,
+`makeplay adopt`, subtitle files next to linked videos, and styled ASS subtitles kept
+or burned in (#1–#10).

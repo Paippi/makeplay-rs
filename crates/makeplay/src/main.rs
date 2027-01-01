@@ -19,7 +19,7 @@ use std::time::Duration;
 
 /// Keep a video library playable on your devices: link what plays, convert what doesn't.
 #[derive(Parser)]
-#[command(version)]
+#[command(version = env!("MAKEPLAY_VERSION"))]
 struct Cli {
     /// Configuration file [default: ./makeplay.toml if it exists, otherwise
     /// ~/.config/makeplay/makeplay.toml]
