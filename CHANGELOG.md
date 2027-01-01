@@ -5,6 +5,15 @@ Versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor 
 the coordinator and its workers; the notes say when. `makeplay --version` also names the
 commit it was built from.
 
+## 0.2.8 – 2027-01-02
+
+- The watch mode never has two runs of one video at once. After a restart, a video that
+  was prioritized and also found by the startup scan got two runs, each making or taking
+  over a job, so two workers converted it (#37).
+- When a job makes its output, other jobs for the same output stop: waiting ones aren't
+  handed out, and a worker on one is told to stop. The run behind such a job looks at
+  the video again (#37).
+
 ## 0.2.7 – 2027-01-02
 
 - While a worker carries on a job from before a restart, a new job its video's run made

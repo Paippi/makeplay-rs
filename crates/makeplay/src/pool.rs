@@ -13,7 +13,7 @@ use crate::fonts::{Lack, needs};
 use crate::job::{Finish, Job, JobSpec, Progress, SharedLive};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -87,11 +87,11 @@ fn is_held(e: &Entry, held: &[PathBuf]) -> bool {
             .is_some_and(|f| held.contains(&f.output))
 }
 
-/// [`Pool::convert`]'s error when a job from before a restart (carried on by a worker)
-/// made the job's output while it waited. Its run decides again from what's recorded
-/// now: the result may be all it needed (only unused subtitle files changed meanwhile),
-/// or not (the subtitles it burns changed).
-pub const SUPERSEDED: &str = "a job from before the restart made this output meanwhile";
+/// [`Pool::convert`]'s error when another job for the same output (e.g. one a worker
+/// carried on from before a restart) made it while this one waited or ran. Its run
+/// decides again from what's recorded now: the result may be all it needed (only unused
+/// subtitle files changed meanwhile), or not (the subtitles it burns changed).
+pub const SUPERSEDED: &str = "another job made this output meanwhile";
 
 impl Entry {
     fn new(job: Job, state: State, owned: bool) -> Self {
@@ -598,7 +598,7 @@ impl Pool {
             match entry.state.clone() {
                 State::Waiting if entry.superseded => {
                     (self.log)(&format!(
-                        "{}: made by the job from before the restart; looking again",
+                        "{}: made by another job meanwhile; looking again",
                         entry.job.spec.label
                     ));
                     inner.jobs.remove(&id);
@@ -866,18 +866,10 @@ impl Pool {
                     }),
                     None => Err("no way to finish this job".into()),
                 };
-                if result.is_ok() {
-                    // a run that made its own job for the same output, still waiting for a
-                    // worker, looks at the video again rather than converting it twice
-                    for e in inner.jobs.values_mut() {
-                        let same_output = matches!(
-                            (&e.job.finish, &job.finish),
-                            (Some(a), Some(b)) if a.output == b.output
-                        );
-                        if e.owned && same_output && matches!(e.state, State::Waiting) {
-                            e.superseded = true;
-                        }
-                    }
+                if result.is_ok()
+                    && let Some(f) = &job.finish
+                {
+                    self.supersede_others(&mut inner, &f.output);
                 }
                 match &result {
                     Ok(()) => (self.log)(&format!(
@@ -893,6 +885,9 @@ impl Pool {
             self.cond.notify_all();
             return result;
         }
+        let made = inner
+            .by_lease(lease)
+            .and_then(|e| e.job.finish.as_ref().map(|f| f.output.clone()));
         if let Some(e) = inner.by_lease(lease) {
             e.state = match &result {
                 Ok(()) => State::Done { worker },
@@ -902,8 +897,44 @@ impl Pool {
                 }
             };
         }
+        if result.is_ok()
+            && let Some(made) = made
+        {
+            self.supersede_others(&mut inner, &made);
+        }
         self.cond.notify_all();
         result
+    }
+
+    /// A job has made `output` (the final one): other jobs for it stop, so a video is
+    /// never converted twice. Jobs from before a restart that no run took over are
+    /// dropped; a run's job ends with [`SUPERSEDED`], and the run looks at the video
+    /// again. A worker on a dropped job hears its lease is gone and stops.
+    fn supersede_others(&self, inner: &mut Inner, output: &Path) {
+        let mut forgotten = Vec::new();
+        inner.jobs.retain(|_, e| {
+            let same = e.job.finish.as_ref().is_some_and(|f| f.output == output);
+            // finished, uploading or running here: past stopping
+            if !same || !matches!(e.state, State::Waiting | State::Leased { .. }) {
+                return true;
+            }
+            if let State::Leased { lease, worker, .. } = &e.state {
+                forgotten.push(*lease);
+                (self.log)(&format!(
+                    "{}: stopped on {worker}, another job made it meanwhile",
+                    e.job.spec.label
+                ));
+            }
+            if !e.owned {
+                return false;
+            }
+            e.state = State::Waiting;
+            e.superseded = true;
+            true
+        });
+        for lease in forgotten {
+            self.forget(lease);
+        }
     }
 }
 
@@ -1255,6 +1286,57 @@ mod tests {
             d.join("final.wav").exists(),
             "the old job's output is in place"
         );
+        assert!(after.lock().jobs.is_empty());
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_running_job_stops_when_a_restored_one_makes_the_same_output() {
+        let d = dir("stops");
+        let jobs = d.join("jobs");
+        let with = |source: u64| {
+            let mut j = finishing_job(&d);
+            j.finish.as_mut().unwrap().state =
+                format!(r#"{{"source": {{"ino": {source}}}, "plan_key": "p"}}"#);
+            j
+        };
+        let before = Arc::new(restart(&jobs, LEASE));
+        let b = Arc::clone(&before);
+        let job = with(1);
+        std::thread::spawn(move || b.convert(job));
+        let old = before
+            .worker_next("server", &[], Duration::from_secs(5))
+            .unwrap();
+
+        // after the restart the run's job (other work: subtitle files changed) gets to
+        // another worker anyway (e.g. it was handed out before the hold existed)
+        let after = Arc::new(restart(&jobs, LEASE));
+        let a = Arc::clone(&after);
+        let job = with(2);
+        let run = std::thread::spawn(move || a.convert(job));
+        while after.lock().jobs.len() < 2 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        after
+            .lock()
+            .jobs
+            .values_mut()
+            .for_each(|e| e.superseded = false);
+        let new = {
+            // give it out by hand, as the hold would refuse
+            let mut inner = after.lock();
+            let lease = inner.id();
+            let e = inner.jobs.values_mut().find(|e| e.owned).unwrap();
+            e.state = State::Leased {
+                lease,
+                worker: "pc".into(),
+                seen: Instant::now(),
+            };
+            lease
+        };
+        upload(&after, old.lease).unwrap();
+        assert_eq!(run.join().unwrap().map(|c| c.by), Err(SUPERSEDED.into()));
+        assert!(!after.worker_heartbeat(new, None), "the pc is told to stop");
         assert!(after.lock().jobs.is_empty());
         let _ = std::fs::remove_dir_all(d);
     }
