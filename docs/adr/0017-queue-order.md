@@ -49,6 +49,8 @@ it.
 
 - `makeplay status` shows the queue's first videos that need work ("next up"), asked
   from the coordinator; without a `[coordinator]` there's nobody to ask.
+  `makeplay status --todo` lists everything to do in the queue's order (the coordinator
+  sends all of it), or without a coordinator in the order the watch mode would use.
 - Progress prefixes (`[i/n]`) count since the queue last ran empty, not per batch.
 - `makeplay run` keeps its order (the files given, or path order).
 - Output folders are watched recursively; on inotify this needs a watch per folder, as

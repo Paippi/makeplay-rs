@@ -5,6 +5,13 @@ Versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor 
 the coordinator and its workers; the notes say when. `makeplay --version` also names the
 commit it was built from.
 
+## 0.2.3 – 2027-01-01
+
+- `makeplay status --todo` lists videos in the order they'll be done (running, waiting
+  for a worker, then the watch mode's queue), notes which are converting where, and says
+  `changed (subtitle files only, keeps its output)` for videos that only gained subtitle
+  files they don't use (#32).
+
 ## 0.2.2 – 2027-01-01
 
 - `makeplay prioritize` takes a subtitle file as its video, so a shell glob like

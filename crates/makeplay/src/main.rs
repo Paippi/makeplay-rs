@@ -283,7 +283,7 @@ fn main() -> ExitCode {
             let priorities = Priorities::open(&state_dir(&config));
             let (q, library) = (Arc::clone(&queue), config.library.clone());
             pool.set_next_up(move || {
-                q.next_up(5)
+                q.next_up(usize::MAX)
                     .iter()
                     .map(|p| p.strip_prefix(&library).unwrap_or(p).display().to_string())
                     .collect()
