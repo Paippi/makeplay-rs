@@ -101,6 +101,11 @@ impl SourceId {
     fn same_video(&self, other: &Self) -> bool {
         (self.ino, self.size, self.mtime_ns) == (other.ino, other.size, other.mtime_ns)
     }
+
+    /// The recorded size and time of a subtitle file next to the video.
+    fn sidecar(&self, name: &str) -> Option<&(String, u64, i128)> {
+        self.sidecars.iter().find(|(n, _, _)| n == name)
+    }
 }
 
 fn mtime_ns(m: &std::fs::Metadata) -> i128 {
@@ -250,6 +255,10 @@ fn run<'a>(
             _ => None,
         };
         let burns = matches!(&a.decision, Ok(Decision::Convert(plan)) if plan.burns_subtitles());
+        let unaffected = match (&previous, &a.decision) {
+            (Some(p), Ok(Decision::Convert(plan))) => unaffected_output(p, &id, &a.output, plan),
+            _ => false,
+        };
         let subtitles_only = previous
             .as_ref()
             .is_some_and(|p| subtitles_only_change(p, &id, &a.output, plan_key.as_deref(), burns));
@@ -273,6 +282,8 @@ fn run<'a>(
                 },
                 None => Outcome::Linked(a.output.clone()),
             }),
+            // Only subtitle files changed, and the output uses none of them: keep it.
+            Ok(Decision::Convert(_)) if unaffected => Ok(Outcome::UpToDate),
             Ok(Decision::Convert(plan)) if subtitles_only && !plan.burns_subtitles() => {
                 let started = Instant::now();
                 update_subtitles(&analysis, plan, &a.output).map(|()| {
@@ -575,6 +586,58 @@ fn subtitles_only_change(
             .plan_key
             .as_deref()
             .map_or(!burns, |key| Some(key) == plan_key)
+}
+
+/// Whether `video`'s existing output for `profile` stays right with `plan` although the
+/// video counts as changed (see [`unaffected_output`]).
+pub fn output_unaffected(config: &Config, profile: &Profile, video: &Path, plan: &Plan) -> bool {
+    let (Ok(now), Some(previous)) = (
+        SourceId::of(video),
+        load_state(&state_path(config, profile, video)),
+    ) else {
+        return false;
+    };
+    let output = previous.output.clone().unwrap_or_default();
+    unaffected_output(&previous, &now, &output, plan)
+}
+
+/// Whether an existing output stays right although the video counts as changed: the
+/// video itself is the same, only its subtitle files changed, the plan is the one the
+/// output was made with, and the output uses no subtitle file, or only one that didn't
+/// change (and, if it isn't burned, no file it may have carried was removed or edited). A new subtitle file in another language then costs nothing, where it would
+/// otherwise mean converting again (hours, when subtitles are burned in).
+fn unaffected_output(previous: &State, now: &SourceId, output: &Path, plan: &Plan) -> bool {
+    let sidecar_unchanged = |name: &str| {
+        let was = previous.source.sidecar(name);
+        was.is_some() && was == now.sidecar(name)
+    };
+    let burned_file_unchanged = match &plan.video {
+        VideoPlan::Encode(e) => match &e.burn {
+            Some(Burn::Text {
+                source: SubtitleRef::External { file_name },
+            }) => sidecar_unchanged(file_name),
+            _ => true,
+        },
+        VideoPlan::Copy { .. } => true,
+    };
+    // With a soft track, the track may have been chosen differently: the subtitle update
+    // handles that. Without one, an output that isn't burned may still carry a track from a
+    // file that's since been removed or edited, so only added files are harmless then. A
+    // burned output has no soft track.
+    let only_added = previous
+        .source
+        .sidecars
+        .iter()
+        .all(|(name, _, _)| sidecar_unchanged(name));
+    let soft_unchanged = plan.subtitle.is_none() && (plan.burns_subtitles() || only_added);
+    previous.error.is_none()
+        && previous.source != *now
+        && previous.source.same_video(now)
+        && previous.output.as_deref() == Some(output)
+        && output.exists()
+        && previous.plan_key.as_deref() == Some(plan.key_without_subtitles().as_str())
+        && soft_unchanged
+        && burned_file_unchanged
 }
 
 /// Remux the existing `output` with `plan`'s subtitle track, keeping its video and audio.
