@@ -382,10 +382,27 @@ fn prioritize(config: &Config, paths: Vec<PathBuf>) -> ExitCode {
             .iter()
             .find(|p| p.exists() && p.starts_with(&config.library))
         {
-            Some(p) if p.is_dir() || library::is_video(p) => found.push(p.clone()),
+            Some(p) if p.is_dir() || library::is_video(p) => {
+                if !found.contains(p) {
+                    found.push(p.clone());
+                }
+            }
+            // a subtitle file (e.g. from `*S01E03*`): its video; anything else is skipped
             Some(p) => {
-                eprintln!("error: {} isn't a video", p.display());
-                return ExitCode::FAILURE;
+                let videos = makeplay::watch::affected(config, p);
+                if videos.is_empty() {
+                    let why = if library::is_subtitle(p) {
+                        "no video for this subtitle file"
+                    } else {
+                        "not a video"
+                    };
+                    eprintln!("skipping {}: {why}", p.display());
+                }
+                for v in videos {
+                    if !found.contains(&v) {
+                        found.push(v);
+                    }
+                }
             }
             None => {
                 eprintln!(
@@ -396,6 +413,10 @@ fn prioritize(config: &Config, paths: Vec<PathBuf>) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         }
+    }
+    if found.is_empty() {
+        eprintln!("error: no videos given");
+        return ExitCode::FAILURE;
     }
     let file = priority::inbox(&state_dir(config));
     let text: String = found.iter().map(|p| format!("{}\n", p.display())).collect();
