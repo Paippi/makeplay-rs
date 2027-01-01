@@ -378,10 +378,33 @@ fn dispatch(
     let running = AtomicUsize::new(0);
     std::thread::scope(|scope| {
         loop {
-            while running.load(Ordering::SeqCst) >= pool.capacity() {
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            let Some((file, i, n)) = queue.pop(Duration::from_secs(1)) else {
+            // A video whose job a worker carries on from before a restart goes first,
+            // whatever its place: its run takes the job over rather than making another.
+            // Until then such jobs keep their slots busy.
+            let carried = pool.carried_on();
+            let rel = |p: &Path| {
+                p.strip_prefix(&config.library)
+                    .unwrap_or(p)
+                    .display()
+                    .to_string()
+            };
+            let taken = if carried.is_empty() {
+                None
+            } else {
+                queue.take_first(|p| {
+                    let prefix = format!("{}: ", rel(p));
+                    carried.iter().any(|l| l.starts_with(&prefix))
+                })
+            };
+            let next = match taken {
+                Some(t) => Some(t),
+                None if running.load(Ordering::SeqCst) + carried.len() >= pool.capacity() => {
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+                None => queue.pop(Duration::from_secs(1)),
+            };
+            let Some((file, i, n)) = next else {
                 continue;
             };
             running.fetch_add(1, Ordering::SeqCst);

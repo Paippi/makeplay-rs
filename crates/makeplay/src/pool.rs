@@ -321,6 +321,19 @@ impl Pool {
         }
     }
 
+    /// Labels of jobs restored after a restart that a worker is still on and no run has
+    /// taken over yet: they keep a slot busy, though nothing is waiting for them.
+    pub fn carried_on(&self) -> Vec<String> {
+        self.lock()
+            .jobs
+            .values()
+            .filter(|e| {
+                !e.owned && matches!(e.state, State::Leased { .. } | State::Uploading { .. })
+            })
+            .map(|e| e.job.spec.label.clone())
+            .collect()
+    }
+
     /// The partial outputs of leased jobs, which a startup cleanup must leave alone.
     pub fn leased_outputs(&self) -> Vec<PathBuf> {
         self.lock()
@@ -502,11 +515,10 @@ impl Pool {
     pub fn convert(&self, job: Job) -> Result<Converted, String> {
         let mut inner = self.lock();
         // A worker may already be converting it, since before a restart.
-        let key = job.key();
         let restored = inner
             .jobs
             .iter()
-            .find(|(_, e)| !e.owned && e.job.key() == key)
+            .find(|(_, e)| !e.owned && e.job.same_work(&job))
             .map(|(id, _)| *id);
         let id = match restored {
             Some(id) => {
@@ -1102,6 +1114,49 @@ mod tests {
         // the run itself puts the output in place
         assert!(d.join("r.wav").exists() && !d.join("final.wav").exists());
         assert_eq!(std::fs::read_dir(&jobs).unwrap().count(), 0, "forgotten");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_restored_job_is_taken_over_though_its_fonts_differ() {
+        let d = dir("takeover");
+        let jobs = d.join("jobs");
+        let with = |files: &[&str]| {
+            let mut j = finishing_job(&d);
+            j.spec.files = files.iter().map(|f| f.to_string()).collect();
+            j.finish.as_mut().unwrap().state = r#"{"source": {"ino": 1}, "plan_key": "p"}"#.into();
+            j
+        };
+        let before = Arc::new(restart(&jobs, LEASE));
+        let b = Arc::clone(&before);
+        let job = with(&["fonts/0-cabin.ttf"]);
+        std::thread::spawn(move || b.convert(job));
+        let offer = before
+            .worker_next("pc", &[], Duration::from_secs(5))
+            .unwrap();
+
+        let after = Arc::new(restart(&jobs, LEASE));
+        assert_eq!(after.carried_on(), ["r"], "a worker is on it");
+        // the store has learned more since: another font file too
+        let a = Arc::clone(&after);
+        let job = with(&["fonts/0-other.ttf", "fonts/1-cabin.ttf"]);
+        let run = std::thread::spawn(move || a.convert(job));
+        while !after.carried_on().is_empty() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            after.lock().jobs.len(),
+            1,
+            "no second job for the same video"
+        );
+        upload(&after, offer.lease).unwrap();
+        assert_eq!(run.join().unwrap().map(|c| c.by), Ok(Some("pc".into())));
+
+        // another plan is other work
+        let x = with(&[]);
+        let mut y = with(&[]);
+        y.finish.as_mut().unwrap().state = r#"{"source": {"ino": 1}, "plan_key": "q"}"#.into();
+        assert!(!x.same_work(&y));
         let _ = std::fs::remove_dir_all(d);
     }
 

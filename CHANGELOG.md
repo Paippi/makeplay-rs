@@ -5,6 +5,15 @@ Versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor 
 the coordinator and its workers; the notes say when. `makeplay --version` also names the
 commit it was built from.
 
+## 0.2.6 – 2027-01-02
+
+- A job a worker carries on from before a coordinator restart is taken over by its
+  video's run even when the fonts the job is given have changed meanwhile (the font
+  store keeps learning). Before, the run made a second job, and the video was converted
+  twice (#35).
+- Videos whose jobs are carried on from before a restart are taken from the queue first,
+  and until then their jobs count as busy slots, so no extra job waits for a worker (#35).
+
 ## 0.2.5 – 2027-01-02
 
 - `status` works out to-do videos again after an update that changes how it judges

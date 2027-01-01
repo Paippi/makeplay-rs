@@ -6,7 +6,7 @@
 //! being worked through.
 
 use std::collections::{HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -86,6 +86,22 @@ impl Queue {
         Some((p, place.0, place.1))
     }
 
+    /// Take the first video `wanted` says yes to, wherever it is: the video, and its place
+    /// as (i, n) like [`Queue::pop`].
+    pub fn take_first(&self, wanted: impl Fn(&Path) -> bool) -> Option<(PathBuf, usize, usize)> {
+        let mut q = self.lock();
+        let at = q.items.iter().position(|(p, _)| wanted(p))?;
+        let (p, _) = q.items.remove(at).expect("found");
+        q.queued.remove(&p);
+        q.taken += 1;
+        let place = (q.taken, q.added);
+        if q.items.is_empty() {
+            q.taken = 0;
+            q.added = 0;
+        }
+        Some((p, place.0, place.1))
+    }
+
     /// The first `n` videos that need work, in order (what `makeplay status` shows).
     pub fn next_up(&self, n: usize) -> Vec<PathBuf> {
         let q = self.lock();
@@ -130,7 +146,9 @@ mod tests {
         q.push_front(["c", "x"].map(PathBuf::from)); // c moves up, x is new
         assert_eq!(q.len(), 5);
         assert_eq!(q.next_up(3), ["c", "x", "b"].map(PathBuf::from));
-        assert_eq!(take(&q), ["c:1/5", "x:2/5", "a:3/5", "b:4/5", "d:5/5"]);
+        let (p, i, n) = q.take_first(|p| p == Path::new("b")).unwrap();
+        assert_eq!((p, i, n), (PathBuf::from("b"), 1, 5));
+        assert_eq!(take(&q), ["c:2/5", "x:3/5", "a:4/5", "d:5/5"]);
         // counting starts over once empty
         q.push_back([(PathBuf::from("e"), false)]);
         assert_eq!(take(&q), ["e:1/1"]);
