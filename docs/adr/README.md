@@ -23,3 +23,4 @@ record that supersedes the old one. Copy [`template.md`](template.md) to
 | [0014](0014-checking-fonts-and-encoders.md) | Checking fonts and encoders | Accepted |
 | [0015](0015-history-and-estimates.md) | A history of conversions, for estimates | Accepted |
 | [0016](0016-font-store.md) | A store of fonts from the library | Accepted |
+| [0017](0017-queue-order.md) | What the watch mode does first | Accepted |

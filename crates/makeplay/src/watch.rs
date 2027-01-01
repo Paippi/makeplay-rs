@@ -8,6 +8,8 @@
 
 use crate::config::Config;
 use crate::library;
+use crate::queue::Queue;
+use crate::run::{Record, record};
 use canplay::parse_sidecar;
 use notify::{EventKind, RecursiveMode, Watcher};
 use std::collections::BTreeMap;
@@ -155,14 +157,100 @@ pub fn remove_partials(config: &Config, keep: &[PathBuf]) -> usize {
     removed
 }
 
-/// Watch the library forever, calling `process` for every video that needs a look:
-/// everything at startup and at each rescan, and settled videos after changes. `gone` is
-/// called with files and folders that disappeared (deleted, renamed or moved away), and
-/// with the whole library before each full scan, so their outputs can be removed.
+/// How urgently a video needs a look, from its records (no probing): 0 its output is gone
+/// (it was watchable and isn't), 1 new, 2 changed (its output is still there), 3 up to
+/// date or failed.
+fn need(config: &Config, video: &Path) -> u8 {
+    config
+        .profiles
+        .iter()
+        .map(|p| match record(config, p, video) {
+            Record::Todo("output missing") => 0,
+            Record::Todo("changed") => 2,
+            Record::Todo(_) => 1,
+            _ => 3,
+        })
+        .min()
+        .unwrap_or(3)
+}
+
+/// `files` in the order to look at them: most needed first, path order within each group
+/// (so a season comes out episode by episode).
+pub fn by_need(config: &Config, files: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut ranked: Vec<(u8, PathBuf)> = files.into_iter().map(|f| (need(config, &f), f)).collect();
+    ranked.sort();
+    ranked.into_iter().map(|(_, f)| f).collect()
+}
+
+/// Where `makeplay prioritize` leaves videos for the running watch, one path per line.
+pub fn priority_file(config: &Config) -> PathBuf {
+    config
+        .history
+        .parent()
+        .unwrap_or(Path::new("."))
+        .join("prioritize")
+}
+
+/// The videos `makeplay prioritize` asked for, taking them from the file.
+fn take_priority(config: &Config) -> Vec<PathBuf> {
+    let file = priority_file(config);
+    let Ok(text) = std::fs::read_to_string(&file) else {
+        return Vec::new();
+    };
+    let _ = std::fs::remove_file(&file);
+    text.lines()
+        .map(PathBuf::from)
+        .flat_map(|p| {
+            if p.is_dir() {
+                library::scan(&p, &output_dirs(config)).unwrap_or_default()
+            } else {
+                vec![p]
+            }
+        })
+        .filter(|p| p.starts_with(&config.library) && library::is_video(p) && p.exists())
+        .collect()
+}
+
+/// The videos whose output `deleted` was, if they're still in the library: those with the
+/// same name (apart from the extension) in the matching library folder.
+fn sources_of_output(config: &Config, deleted: &Path) -> Vec<PathBuf> {
+    let Some(profile) = config
+        .profiles
+        .iter()
+        .find(|p| deleted.starts_with(&p.output_dir))
+    else {
+        return Vec::new();
+    };
+    let Ok(rel) = deleted.strip_prefix(&profile.output_dir) else {
+        return Vec::new();
+    };
+    let hidden = rel
+        .components()
+        .any(|c| c.as_os_str().to_string_lossy().starts_with('.'));
+    let Some(stem) = rel.file_stem() else {
+        return Vec::new();
+    };
+    if hidden || !library::is_video(deleted) {
+        return Vec::new();
+    }
+    let dir = config.library.join(rel.parent().unwrap_or(Path::new("")));
+    library::siblings(&dir.join("x"))
+        .into_iter()
+        .map(|n| dir.join(n))
+        .filter(|p| library::is_video(p) && p.file_stem() == Some(stem) && p.is_file())
+        .collect()
+}
+
+/// Watch the library forever, filling `queue` with videos that need a look: everything at
+/// startup and at each rescan (most needed first), settled videos after changes, and at
+/// the front, videos whose output was deleted and those `makeplay prioritize` names.
+/// `gone` is called with files and folders that disappeared from the library (deleted,
+/// renamed or moved away), and with the whole library before each full scan, so their
+/// outputs can be removed.
 pub fn watch(
     config: &Config,
     opts: WatchOptions,
-    mut process: impl FnMut(&[PathBuf]),
+    queue: &Queue,
     mut gone: impl FnMut(&[PathBuf]),
 ) -> Result<(), String> {
     let (tx, rx) = mpsc::channel();
@@ -171,24 +259,47 @@ pub fn watch(
     watcher
         .watch(&config.library, RecursiveMode::Recursive)
         .map_err(|e| format!("can't watch {}: {e}", config.library.display()))?;
+    // outputs outside the library: their deletion means their video needs redoing
+    for dir in output_dirs(config) {
+        if dir.starts_with(&config.library) {
+            continue;
+        }
+        let _ = std::fs::create_dir_all(&dir);
+        watcher
+            .watch(&dir, RecursiveMode::Recursive)
+            .map_err(|e| format!("can't watch {}: {e}", dir.display()))?;
+    }
 
     let scan = || {
-        library::scan(&config.library, &output_dirs(config)).map_err(|e| format!("can't scan: {e}"))
+        library::scan(&config.library, &output_dirs(config))
+            .map(|f| by_need(config, f))
+            .map_err(|e| format!("can't scan: {e}"))
     };
     gone(std::slice::from_ref(&config.library));
-    process(&scan()?);
+    queue.push_back(scan()?);
     let mut last_scan = Instant::now();
     let mut pending = Pending::default();
 
     loop {
         match rx.recv_timeout(Duration::from_secs(1)) {
             Ok(Ok(event)) => {
+                let now = Instant::now();
+                if matches!(event.kind, EventKind::Remove(_)) {
+                    // an output deleted while its video is still there: redo it first
+                    let redo: Vec<PathBuf> = event
+                        .paths
+                        .iter()
+                        .flat_map(|p| sources_of_output(config, p))
+                        .collect();
+                    if !redo.is_empty() {
+                        queue.push_front(redo);
+                    }
+                }
                 let relevant = matches!(
                     event.kind,
                     EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
                 );
                 if relevant {
-                    let now = Instant::now();
                     for path in &event.paths {
                         for video in affected(config, path) {
                             pending.mark(video, now);
@@ -205,6 +316,10 @@ pub fn watch(
             Err(mpsc::RecvTimeoutError::Disconnected) => return Err("file watcher stopped".into()),
         }
 
+        let asked = take_priority(config);
+        if !asked.is_empty() {
+            queue.push_front(asked);
+        }
         if !pending.is_empty() {
             let (ready, removed) = pending.ready(Instant::now(), opts.settle, |p| {
                 std::fs::metadata(p).ok().map(|m| m.len())
@@ -213,12 +328,12 @@ pub fn watch(
                 gone(&removed);
             }
             if !ready.is_empty() {
-                process(&ready);
+                queue.push_back(by_need(config, ready));
             }
         }
         if last_scan.elapsed() >= opts.rescan {
             gone(std::slice::from_ref(&config.library));
-            process(&scan()?);
+            queue.push_back(scan()?);
             last_scan = Instant::now();
         }
     }
@@ -229,6 +344,42 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::collections::HashMap;
+
+    #[test]
+    fn deleted_outputs_map_to_their_videos() {
+        let root = std::env::temp_dir().join(format!("makeplay-sources-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("lib/show")).unwrap();
+        for f in ["e1.mkv", "e1.en.srt", "e2.avi", "e10.mkv"] {
+            std::fs::write(root.join("lib/show").join(f), "").unwrap();
+        }
+        let config = Config::parse(
+            "library = \"lib\"\n[profiles.rp3]\noutput_dir = \"/out/rp3\"\ndevice = \"raspberry-pi-3+kodi\"\n",
+            &root,
+        )
+        .unwrap();
+        let sources = |p: &str| sources_of_output(&config, Path::new(p));
+        assert_eq!(
+            sources("/out/rp3/show/e1.mp4"),
+            [root.join("lib/show/e1.mkv")]
+        );
+        assert_eq!(
+            sources("/out/rp3/show/e2.mp4"),
+            [root.join("lib/show/e2.avi")]
+        );
+        assert!(sources("/out/rp3/show/e1.en.srt").is_empty(), "not a video");
+        assert!(
+            sources("/out/rp3/show/.e1.mp4.part.mp4").is_empty(),
+            "hidden"
+        );
+        assert!(sources("/out/rp3/show/e3.mp4").is_empty(), "video gone");
+        assert!(sources("/out/rp3/other/e1.mp4").is_empty(), "other folder");
+        assert!(
+            sources("/elsewhere/show/e1.mp4").is_empty(),
+            "not an output"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn waits_until_size_is_stable() {
