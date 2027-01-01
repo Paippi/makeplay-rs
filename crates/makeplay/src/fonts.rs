@@ -131,6 +131,19 @@ pub fn check() -> Vec<Problem> {
     problems
 }
 
+/// Whether `family` (or a metric-compatible stand-in) is installed on this machine.
+pub fn installed(family: &str) -> bool {
+    output(Command::new("fc-match").args(["-f", "%{family}", family]))
+        .is_some_and(|f| f.split(',').any(|f| acceptable(family, f)))
+}
+
+/// The font family a [`substitutions`] warning says was missing, if it's about one.
+pub fn missing_family(warning: &str) -> Option<String> {
+    let rest = warning.strip_prefix('"')?;
+    let (family, rest) = rest.split_once('"')?;
+    rest.contains(" was drawn with ").then(|| family.to_owned())
+}
+
 /// What a job needs, judged by its FFmpeg arguments.
 pub fn needs<'a>(args: impl IntoIterator<Item = &'a String>) -> Vec<Lack> {
     let (mut x264, mut burn) = (false, false);
@@ -262,6 +275,18 @@ pub fn substitutions(log: &str, fonts: &Path) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_families() {
+        assert_eq!(
+            missing_family("\"Cabin F\" (bold) was drawn with DejaVu Sans").as_deref(),
+            Some("Cabin F")
+        );
+        assert_eq!(
+            missing_family("no font has character U+3042 (asked for in \"Arial\")"),
+            None
+        );
+    }
 
     #[test]
     fn stand_ins_are_acceptable() {

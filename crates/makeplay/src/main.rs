@@ -72,6 +72,9 @@ enum Command {
         /// List the videos still to do, with why.
         #[arg(long)]
         todo: bool,
+        /// List the videos whose burned subtitles lack fonts, and which.
+        #[arg(long)]
+        warnings: bool,
         /// Everything as JSON.
         #[arg(long)]
         json: bool,
@@ -165,7 +168,12 @@ fn main() -> ExitCode {
         Command::History {
             command: HistoryCommand::Import,
         } => import_history(&config),
-        Command::Status { failed, todo, json } => match makeplay::status::summarize(&config) {
+        Command::Status {
+            failed,
+            todo,
+            warnings,
+            json,
+        } => match makeplay::status::summarize(&config) {
             Ok(summary) if json => {
                 println!(
                     "{}",
@@ -174,7 +182,10 @@ fn main() -> ExitCode {
                 ExitCode::SUCCESS
             }
             Ok(summary) => {
-                print!("{}", makeplay::status::render(&summary, failed, todo));
+                print!(
+                    "{}",
+                    makeplay::status::render(&summary, failed, todo, warnings)
+                );
                 ExitCode::SUCCESS
             }
             Err(e) => {
@@ -391,9 +402,19 @@ fn process_one(config: &Config, opts: RunOptions, file: &Path, prefix: &str) -> 
                 output,
                 elapsed,
                 by,
+                missing_fonts,
             } => {
                 let on = by.as_ref().map(|w| format!(" on {w}")).unwrap_or_default();
-                format!("converted{on} in {} -> {}", duration(*elapsed), rel(output))
+                let missing = if missing_fonts.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (fonts missing: {})", missing_fonts.join(", "))
+                };
+                format!(
+                    "converted{on} in {} -> {}{missing}",
+                    duration(*elapsed),
+                    rel(output)
+                )
             }
             Outcome::Embedded { output, sidecar } => {
                 format!(

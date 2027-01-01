@@ -3,6 +3,7 @@
 use crate::analyze::analyze;
 use crate::config::Config;
 use crate::coordinator::read_token;
+use crate::fontstore::{self, FontStore};
 use crate::history::{
     self, HERE, Kind, Speeds, Streak, Totals, Work, estimate as estimate_time, long_duration,
 };
@@ -29,6 +30,9 @@ pub struct ProfileSummary {
     pub todo: Vec<(String, String)>,
     /// Failed videos, with the error.
     pub failed: Vec<(String, String)>,
+    /// Converted videos whose burned subtitles lack fonts, with the families.
+    #[serde(default)]
+    pub missing_fonts: Vec<(String, Vec<String>)>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -205,6 +209,7 @@ pub fn summarize(config: &Config) -> Result<Summary, String> {
             .display()
             .to_string()
     };
+    let mut store: Option<FontStore> = None;
     let profiles: Vec<ProfileSummary> = config
         .profiles
         .iter()
@@ -218,6 +223,19 @@ pub fn summarize(config: &Config) -> Result<Summary, String> {
                 match record(config, p, v) {
                     Record::Linked => s.linked += 1,
                     Record::Converted => s.converted += 1,
+                    Record::MissingFonts(families) => {
+                        let st = store.get_or_insert_with(|| {
+                            let dir = config.history.parent().unwrap_or(Path::new("."));
+                            FontStore::open(dir, &config.library)
+                        });
+                        if families.iter().any(|f| fontstore::available(v, f, st)) {
+                            // makeplay converts it again with the font
+                            s.todo.push((rel(v), "missing fonts found".to_owned()));
+                        } else {
+                            s.converted += 1;
+                            s.missing_fonts.push((rel(v), families));
+                        }
+                    }
                     Record::Todo(why) => s.todo.push((rel(v), why.to_owned())),
                     Record::Failed(e) => s.failed.push((rel(v), e)),
                 }
@@ -457,7 +475,7 @@ fn progress(j: &JobStatus) -> String {
 }
 
 /// The summary as text. `failed` and `todo` list those videos.
-pub fn render(s: &Summary, failed: bool, todo: bool) -> String {
+pub fn render(s: &Summary, failed: bool, todo: bool, warnings: bool) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "library {}: {} videos", s.library.display(), s.videos);
     let several = s.profiles.len();
@@ -505,6 +523,23 @@ pub fn render(s: &Summary, failed: bool, todo: bool) -> String {
         if failed {
             for (v, e) in &p.failed {
                 let _ = writeln!(out, "    {v}: {e}");
+            }
+        }
+        if !p.missing_fonts.is_empty() {
+            let _ = writeln!(
+                out,
+                "  fonts missing {:>3}{}",
+                p.missing_fonts.len(),
+                if warnings {
+                    String::new()
+                } else {
+                    "   (makeplay status --warnings)".to_owned()
+                }
+            );
+            if warnings {
+                for (v, families) in &p.missing_fonts {
+                    let _ = writeln!(out, "    {v}: {}", families.join(", "));
+                }
             }
         }
     }
@@ -645,6 +680,7 @@ mod tests {
                 converted: 1,
                 todo: vec![("a.mkv".into(), "new".into())],
                 failed: vec![("b.mkv".into(), "ffmpeg failed: x".into())],
+                missing_fonts: vec![],
             }],
             coordinator: Some(Status {
                 workers: vec![
@@ -674,7 +710,7 @@ mod tests {
             streak: None,
             totals: None,
         };
-        let text = render(&s, true, false);
+        let text = render(&s, true, false, false);
         let expected = "\
 library /lib: 5 videos
 
