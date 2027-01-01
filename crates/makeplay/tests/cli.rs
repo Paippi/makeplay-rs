@@ -107,7 +107,8 @@ fn history_is_imported_from_the_journal() {
         "-- Boot 1 --\n\
          1766862000.5 host makeplay[1]: [1/2] tv/a.mkv: small transcode ...\n\
          1766862858.5 host makeplay[1]: [1/2] tv/a.mkv: small converted in 3m 0s -> {out}\n\
-         1766869999.5 host makeplay[1]: tv/gone.mkv: small converted on pc in 2h 10m -> /nonexistent/gone.mp4\n"
+         1766869999.5 host makeplay[1]: tv/gone.mkv: small converted on pc in 2h 10m -> /nonexistent/gone.mp4\n\
+         1766870500.5 host makeplay[1]: tv/a.mkv: small converted on pc in 1m 0s -> /nonexistent/redone.mp4\n"
     );
     let import = || {
         let mut child = Command::new(env!("CARGO_BIN_EXE_makeplay"))
@@ -128,8 +129,12 @@ fn history_is_imported_from_the_journal() {
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
     let first = import();
-    assert!(first.contains("added 1 conversions"), "{first}");
-    assert!(first.contains("1 skipped: output gone"), "{first}");
+    // the redone one's output is gone, but its video is there to measure
+    assert!(first.contains("added 2 conversions"), "{first}");
+    assert!(
+        first.contains("1 skipped: output and video gone"),
+        "{first}"
+    );
     // a conversion the service records meanwhile is kept
     {
         use std::io::Write;
@@ -146,7 +151,7 @@ fn history_is_imported_from_the_journal() {
     // importing again adds nothing
     let again = import();
     assert!(
-        again.contains("added 0 conversions") && again.contains("1 already there"),
+        again.contains("added 0 conversions") && again.contains("2 already there"),
         "{again}"
     );
     let history = std::fs::read_to_string(root.join("history.jsonl")).unwrap();
@@ -157,5 +162,12 @@ fn history_is_imported_from_the_journal() {
     assert_eq!(e["secs"], 180.0);
     assert!((e["duration"].as_f64().unwrap() - 3.0).abs() < 0.1, "{e}");
     assert_eq!(e["kind"]["height"], 720);
+    // measured from the video
+    let redone: serde_json::Value = serde_json::from_str(history.lines().nth(1).unwrap()).unwrap();
+    assert_eq!(redone["worker"], "pc");
+    assert!(
+        (redone["duration"].as_f64().unwrap() - 3.0).abs() < 0.1,
+        "{redone}"
+    );
     std::fs::remove_dir_all(&root).unwrap();
 }

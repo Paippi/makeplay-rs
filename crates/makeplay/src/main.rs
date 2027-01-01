@@ -485,9 +485,10 @@ fn import_history(config: &Config) -> ExitCode {
             known += 1;
             continue;
         }
-        let Some(duration) = canplay::Probe::run(Path::new(&l.output))
-            .ok()
-            .and_then(|p| p.format.duration)
+        // the length from the output, or the video if the output is gone (redone, pruned)
+        let length = |p: &Path| canplay::Probe::run(p).ok().and_then(|p| p.format.duration);
+        let Some(duration) =
+            length(Path::new(&l.output)).or_else(|| length(&config.library.join(&l.video)))
         else {
             gone += 1;
             continue;
@@ -520,7 +521,7 @@ fn import_history(config: &Config) -> ExitCode {
         }
     }
     println!(
-        "added {added} conversions to {} ({known} already there, {gone} skipped: output gone)",
+        "added {added} conversions to {} ({known} already there, {gone} skipped: output and video gone)",
         config.history.display()
     );
     ExitCode::SUCCESS
