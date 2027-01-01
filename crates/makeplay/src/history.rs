@@ -257,58 +257,51 @@ const BREAK: f64 = 15.0 * 60.0;
 /// The latest streak: conversions whose times overlap or follow each other within
 /// [`BREAK`]. `busy` says whether anything is converting right now; `started` is when the
 /// oldest job still running began, if that's known.
+///
+/// Spans are merged in order of their start, each group ending where its latest span ends,
+/// so a long conversion bridges the pauses between short ones running beside it.
 pub fn streak(entries: &[Entry], now: u64, busy: bool, started: Option<u64>) -> Option<Streak> {
-    let mut spans: Vec<(f64, f64, &Entry)> = entries
-        .iter()
-        .map(|e| (e.started(), e.finished as f64, e))
-        .collect();
-    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
-    // walk back from the latest conversion while the spans connect
-    let mut latest_end = f64::MIN;
-    let mut first = spans.len();
-    for (i, (_, end, _)) in spans.iter().enumerate().rev() {
-        if first == spans.len() {
-            first = i;
-            latest_end = *end;
-            continue;
-        }
-        let earliest_start = spans[first].0;
-        if *end + BREAK < earliest_start {
-            break;
-        }
-        first = i;
-        latest_end = latest_end.max(*end);
-    }
     let now_f = now as f64;
-    let ongoing =
-        busy && (first == spans.len() || latest_end + BREAK >= now_f || started.is_some());
-    if first == spans.len() {
-        let since = started? as f64;
-        return Some(Streak {
-            secs: (now_f - since).max(0.0) as u64,
-            ongoing: true,
-            ..Default::default()
-        });
+    let mut spans: Vec<(f64, f64, Option<&Entry>)> = entries
+        .iter()
+        .map(|e| (e.started(), e.finished as f64, Some(e)))
+        .collect();
+    if busy {
+        // what's running now, from the oldest running job's start
+        let since = started.map_or(now_f, |s| s as f64);
+        spans.push((since, now_f, None));
     }
+    if spans.is_empty() {
+        return None;
+    }
+    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // merge forward; keep where the last group starts
+    let (mut group, mut group_start, mut group_end) = (0, spans[0].0, spans[0].1);
+    for (i, (start, end, _)) in spans.iter().enumerate().skip(1) {
+        if *start > group_end + BREAK {
+            (group, group_start, group_end) = (i, *start, *end);
+        } else {
+            group_end = group_end.max(*end);
+        }
+    }
+    let ongoing = busy && group_end + BREAK >= now_f;
     let mut s = Streak {
         ongoing,
         ..Default::default()
     };
-    let mut since = spans[first].0;
-    if let Some(st) = started.filter(|_| ongoing) {
-        since = since.min(st as f64);
-    }
-    for (_, _, e) in &spans[first..] {
-        if e.task == Task::Convert {
-            s.converted += 1;
-            s.video_secs += e.duration;
-            *s.by_worker.entry(e.worker.clone()).or_default() += 1;
-        } else {
-            s.subtitles += 1;
+    for (_, _, e) in &spans[group..] {
+        match e {
+            Some(e) if e.task == Task::Convert => {
+                s.converted += 1;
+                s.video_secs += e.duration;
+                *s.by_worker.entry(e.worker.clone()).or_default() += 1;
+            }
+            Some(_) => s.subtitles += 1,
+            None => {}
         }
     }
-    let end = if ongoing { now_f } else { latest_end };
-    s.secs = (end - since).max(0.0) as u64;
+    let end = if ongoing { now_f } else { group_end };
+    s.secs = (end - group_start).max(0.0) as u64;
     Some(s)
 }
 
@@ -546,6 +539,19 @@ mod tests {
         let s = streak(&[], 500, true, Some(200)).unwrap();
         assert_eq!((s.secs, s.converted), (300, 0));
         assert_eq!(streak(&[], 500, false, None), None);
+
+        // a long server job bridges the PC's pause between two short ones
+        let h = [
+            entry(20_000, "server", 1400.0, 10_000.0, Some(ANIME)), // 10_000..20_000
+            entry(12_000, "pc", 1400.0, 1_000.0, Some(ANIME)),      // 11_000..12_000
+            entry(19_000, "pc", 1400.0, 1_000.0, Some(ANIME)),      // 18_000..19_000, after 6000 s
+        ];
+        let s = streak(&h, 20_500, false, None).unwrap();
+        assert_eq!((s.converted, s.secs), (3, 10_000));
+        // and one running now keeps it going
+        let s = streak(&h, 30_000, true, Some(20_100)).unwrap();
+        assert!(s.ongoing);
+        assert_eq!((s.converted, s.secs), (3, 20_000));
     }
 
     #[test]

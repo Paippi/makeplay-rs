@@ -314,6 +314,15 @@ fn short(label: &str, profiles: usize, width: usize) -> String {
     }
 }
 
+/// `1 subtitle update`, `2 subtitle updates`
+fn plural(n: usize, what: &str) -> String {
+    if n == 1 {
+        format!("1 {what}")
+    } else {
+        format!("{n} {what}s")
+    }
+}
+
 /// `a`, `a and b`, `a, b and c`
 fn and_list(items: &[String]) -> String {
     match items {
@@ -390,7 +399,7 @@ fn render_estimate(
             )
         };
         if s.subtitles > 0 {
-            what.push_str(&format!(", {} subtitle updates", s.subtitles));
+            what.push_str(&format!(", {}", plural(s.subtitles, "subtitle update")));
         }
         let when = if s.ongoing {
             "busy for"
@@ -407,7 +416,7 @@ fn render_estimate(
             .map(|(w, secs)| format!("{} {}", worker_name(w), long_duration(**secs)))
             .collect();
         let subtitles = if t.subtitles > 0 {
-            format!(", {} subtitle updates", t.subtitles)
+            format!(", {}", plural(t.subtitles, "subtitle update"))
         } else {
             String::new()
         };
