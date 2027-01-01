@@ -159,8 +159,8 @@ pub struct Status {
     pub running: Vec<JobStatus>,
     /// Labels of jobs waiting for a worker, oldest first.
     pub waiting: Vec<String>,
-    /// The first videos in the watch mode's queue that need work, in order (library
-    /// paths); they become jobs when a worker is free.
+    /// The videos in the watch mode's queue that need work, in order (library paths);
+    /// they become jobs when a worker is free.
     #[serde(default)]
     pub next_up: Vec<String>,
 }

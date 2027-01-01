@@ -9,9 +9,11 @@ use crate::history::{
 };
 use crate::library;
 use crate::pool::{JobStatus, Status};
+use crate::priority::Priorities;
 use crate::report::duration;
 use crate::run::{Record, record};
 use crate::run::{SourceId, output_unaffected};
+use crate::watch::state_dir;
 use makeplay_plan::Decision;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -75,6 +77,10 @@ struct Cached {
     /// Needs converting (not just linking).
     convert: bool,
     kind: Option<Kind>,
+    /// Changed, but only in subtitle files its output doesn't use: it keeps its output.
+    /// `None` in caches from before this was kept (probed again).
+    #[serde(default)]
+    keeps_output: Option<bool>,
 }
 
 /// Length and kind of work of to-do videos, probing (headers only) those not yet known.
@@ -93,7 +99,7 @@ fn lookups(config: &Config, todo: &[(String, String)]) -> BTreeMap<String, Cache
         };
         if cache
             .get(&key(profile, video))
-            .is_some_and(|c| c.source == id)
+            .is_some_and(|c| c.source == id && c.keeps_output.is_some())
         {
             continue;
         }
@@ -102,15 +108,15 @@ fn lookups(config: &Config, todo: &[(String, String)]) -> BTreeMap<String, Cache
         };
         let duration = v.probe.format.duration.unwrap_or(0.0);
         for a in &v.profiles {
-            let (convert, kind) = match &a.decision {
+            let (convert, kind, keeps_output) = match &a.decision {
                 // only unused subtitle files changed: makeplay will just update its record
                 Ok(Decision::Convert(plan))
                     if output_unaffected(config, a.profile, &path, plan) =>
                 {
-                    (false, None)
+                    (false, None, true)
                 }
-                Ok(Decision::Convert(plan)) => (true, Kind::of(&v, plan)),
-                _ => (false, None),
+                Ok(Decision::Convert(plan)) => (true, Kind::of(&v, plan), false),
+                _ => (false, None, false),
             };
             cache.insert(
                 key(&a.profile.name, video),
@@ -119,6 +125,7 @@ fn lookups(config: &Config, todo: &[(String, String)]) -> BTreeMap<String, Cache
                     duration,
                     convert,
                     kind,
+                    keeps_output: Some(keeps_output),
                 },
             );
         }
@@ -138,18 +145,14 @@ fn lookups(config: &Config, todo: &[(String, String)]) -> BTreeMap<String, Cache
 /// running jobs and the history.
 fn estimate(
     config: &Config,
-    profiles: &[ProfileSummary],
+    todo: &[(String, String)],
+    cache: &BTreeMap<String, Cached>,
     coordinator: Option<&Status>,
     speeds: &Speeds,
 ) -> Estimate {
-    let todo: Vec<(String, String)> = profiles
-        .iter()
-        .flat_map(|p| p.todo.iter().map(|(v, _)| (v.clone(), p.name.clone())))
-        .collect();
-    let cache = lookups(config, &todo);
     let mut e = Estimate::default();
     let mut work = Vec::new();
-    for (video, profile) in &todo {
+    for (video, profile) in todo {
         let Some(c) = cache.get(&format!("{profile}\t{video}")) else {
             continue;
         };
@@ -192,6 +195,52 @@ fn estimate(
     }
     e.workers = known;
     e
+}
+
+/// Put `todo` in the order the videos will be done, noting what's running or waiting:
+/// the coordinator's running and waiting jobs, then its queue. Without a coordinator to
+/// ask, or for videos it hasn't queued, the order the watch mode uses: prioritized
+/// videos (`pending`, from `makeplay prioritize`), output missing, new, changed; path
+/// order within each.
+fn order_todo(
+    todo: &mut [(String, String)],
+    profile: &str,
+    coordinator: Option<&Status>,
+    pending: &[String],
+) {
+    let label = |v: &str| format!("{v}: {profile}");
+    let place = |v: &str| -> (usize, usize) {
+        let queued = coordinator.and_then(|c| {
+            let running = c.running.iter().position(|j| j.label == label(v));
+            let waiting = c.waiting.iter().position(|l| *l == label(v));
+            let next = c.next_up.iter().position(|x| x == v);
+            running
+                .or_else(|| waiting.map(|i| c.running.len() + i))
+                .or_else(|| next.map(|i| c.running.len() + c.waiting.len() + i))
+        });
+        let prioritized = pending.iter().position(|x| x == v).unwrap_or(usize::MAX);
+        (queued.unwrap_or(usize::MAX), prioritized)
+    };
+    let need = |why: &str| match why {
+        "output missing" => 0,
+        w if w.starts_with("changed") => 2,
+        _ => 1,
+    };
+    todo.sort_by(|(a, wa), (b, wb)| {
+        let (qa, pa) = place(a);
+        let (qb, pb) = place(b);
+        (qa, pa, need(wa), a.as_str()).cmp(&(qb, pb, need(wb), b.as_str()))
+    });
+    if let Some(c) = coordinator {
+        for (v, why) in todo.iter_mut() {
+            if let Some(j) = c.running.iter().find(|j| j.label == label(v)) {
+                let on = j.on.as_deref().unwrap_or("this machine");
+                *why = format!("{why}, converting on {on}");
+            } else if c.waiting.contains(&label(v)) {
+                *why = format!("{why}, waiting for a worker");
+            }
+        }
+    }
 }
 
 /// Read every video's records (no probing) and ask the coordinator.
@@ -248,9 +297,36 @@ pub fn summarize(config: &Config) -> Result<Summary, String> {
         Some(Ok(s)) => (Some(s), None),
         Some(Err(e)) => (None, Some(e)),
     };
+    let todo: Vec<(String, String)> = profiles
+        .iter()
+        .flat_map(|p| p.todo.iter().map(|(v, _)| (v.clone(), p.name.clone())))
+        .collect();
+    let cache = lookups(config, &todo);
+    let pending: Vec<String> = Priorities::open(&state_dir(config))
+        .pending()
+        .iter()
+        .map(|v| {
+            v.strip_prefix(&config.library)
+                .unwrap_or(v)
+                .display()
+                .to_string()
+        })
+        .collect();
+    let mut profiles = profiles;
+    for p in &mut profiles {
+        for (v, why) in &mut p.todo {
+            let keeps = cache
+                .get(&format!("{}\t{v}", p.name))
+                .is_some_and(|c| c.keeps_output == Some(true));
+            if keeps && why == "changed" {
+                *why = "changed (subtitle files only, keeps its output)".to_owned();
+            }
+        }
+        order_todo(&mut p.todo, &p.name, coordinator.as_ref(), &pending);
+    }
     let entries = history::load(&config.history);
     let speeds = Speeds::learn(&entries);
-    let estimate = estimate(config, &profiles, coordinator.as_ref(), &speeds);
+    let estimate = estimate(config, &todo, &cache, coordinator.as_ref(), &speeds);
     let now = history::now();
     let running = coordinator.as_ref().map(|s| &s.running[..]).unwrap_or(&[]);
     let started = running
@@ -605,7 +681,7 @@ pub fn render(s: &Summary, failed: bool, todo: bool, warnings: bool) -> String {
         .waiting
         .iter()
         .map(|l| (short(l, several, 60), true))
-        .chain(c.next_up.iter().map(|l| (short(l, 1, 60), false)))
+        .chain(c.next_up.iter().take(5).map(|l| (short(l, 1, 60), false)))
         .collect();
     if !next.is_empty() {
         let _ = writeln!(out, "\nnext up");
@@ -650,6 +726,47 @@ mod tests {
             local_address("server.example.org:8740"),
             "server.example.org:8740"
         );
+    }
+
+    #[test]
+    fn todo_in_the_order_it_will_be_done() {
+        let todo = |items: &[(&str, &str)]| -> Vec<(String, String)> {
+            items
+                .iter()
+                .map(|(v, w)| (v.to_string(), w.to_string()))
+                .collect()
+        };
+        let mut t = todo(&[
+            ("a.mkv", "new"),
+            ("b.mkv", "changed"),
+            ("c.mkv", "output missing"),
+            ("d.mkv", "new"),
+            ("e.mkv", "new"),
+        ]);
+        // no coordinator: prioritized, then by need, then path
+        order_todo(&mut t, "pi", None, &["e.mkv".into()]);
+        let names = |t: &[(String, String)]| t.iter().map(|(v, _)| v.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&t), ["e.mkv", "c.mkv", "a.mkv", "d.mkv", "b.mkv"]);
+
+        // the coordinator's order wins, and running and waiting jobs are noted
+        let c = Status {
+            running: vec![JobStatus {
+                label: "d.mkv: pi".into(),
+                on: Some("pc".into()),
+                preparing: false,
+                uploading: false,
+                elapsed_secs: 1,
+                percent: None,
+                left_secs: None,
+            }],
+            waiting: vec!["b.mkv: pi".into()],
+            next_up: vec!["a.mkv".into()],
+            ..Default::default()
+        };
+        order_todo(&mut t, "pi", Some(&c), &["e.mkv".into()]);
+        assert_eq!(names(&t), ["d.mkv", "b.mkv", "a.mkv", "e.mkv", "c.mkv"]);
+        assert_eq!(t[0].1, "new, converting on pc");
+        assert_eq!(t[1].1, "changed, waiting for a worker");
     }
 
     #[test]

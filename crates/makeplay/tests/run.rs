@@ -742,6 +742,10 @@ fn styled_subtitles_keep_or_burn() {
     // status doesn't count it as work left
     let summary = makeplay::status::summarize(&burning).unwrap();
     assert_eq!(summary.profiles[0].todo.len(), 1);
+    assert_eq!(
+        summary.profiles[0].todo[0].1,
+        "changed (subtitle files only, keeps its output)"
+    );
     assert_eq!(summary.estimate.to_convert, 0);
     assert_eq!(run(&burning, "styled.mkv"), Outcome::UpToDate);
     assert_eq!(std::fs::metadata(&out).unwrap().modified().unwrap(), before);
