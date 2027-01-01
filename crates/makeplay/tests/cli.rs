@@ -130,6 +130,19 @@ fn history_is_imported_from_the_journal() {
     let first = import();
     assert!(first.contains("added 1 conversions"), "{first}");
     assert!(first.contains("1 skipped: output gone"), "{first}");
+    // a conversion the service records meanwhile is kept
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(root.join("history.jsonl"))
+            .unwrap();
+        writeln!(
+            f,
+            r#"{{"finished":1766900000,"video":"tv/new.mkv","profile":"small","worker":"pc","duration":1.0,"secs":1.0,"kind":null}}"#
+        )
+        .unwrap();
+    }
     // importing again adds nothing
     let again = import();
     assert!(
@@ -137,7 +150,8 @@ fn history_is_imported_from_the_journal() {
         "{again}"
     );
     let history = std::fs::read_to_string(root.join("history.jsonl")).unwrap();
-    let e: serde_json::Value = serde_json::from_str(history.trim()).unwrap();
+    assert!(history.contains("tv/new.mkv"), "{history}");
+    let e: serde_json::Value = serde_json::from_str(history.lines().next().unwrap()).unwrap();
     assert_eq!(e["finished"], 1_766_862_858u64);
     assert_eq!(e["worker"], "here");
     assert_eq!(e["secs"], 180.0);

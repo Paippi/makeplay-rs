@@ -467,6 +467,8 @@ fn prune_path(config: &Config, path: &Path, dry_run: bool, force: bool) -> Optio
 fn import_history(config: &Config) -> ExitCode {
     use makeplay::history::{self, Entry, HERE, Kind};
     use std::io::BufRead;
+    // New entries are appended, like the service does, never by rewriting the file: a
+    // conversion finishing meanwhile keeps its line. (The history is sorted when read.)
     let mut entries = history::load(&config.history);
     let before = entries.len();
     let (mut known, mut gone) = (0, 0);
@@ -511,11 +513,11 @@ fn import_history(config: &Config) -> ExitCode {
         });
     }
     let added = entries.len() - before;
-    if added > 0
-        && let Err(e) = history::save(&config.history, &mut entries)
-    {
-        eprintln!("error: {e}");
-        return ExitCode::FAILURE;
+    for e in &entries[before..] {
+        if let Err(err) = history::append(&config.history, e) {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
     }
     println!(
         "added {added} conversions to {} ({known} already there, {gone} skipped: output gone)",

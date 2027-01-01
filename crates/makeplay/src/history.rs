@@ -127,19 +127,6 @@ pub fn load(path: &Path) -> Vec<Entry> {
     entries
 }
 
-/// Replace the history file with `entries` (sorted by when they finished).
-pub fn save(path: &Path, entries: &mut [Entry]) -> Result<(), String> {
-    entries.sort_by_key(|e| e.finished);
-    let mut text = String::new();
-    for e in entries.iter() {
-        text.push_str(&serde_json::to_string(e).expect("serializes"));
-        text.push('\n');
-    }
-    let tmp = path.with_extension("jsonl.tmp");
-    std::fs::write(&tmp, text).map_err(|e| format!("can't write {}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("can't write {}: {e}", path.display()))
-}
-
 /// How much each conversion counts against the ones before: recent ones matter most.
 const WEIGHT: f64 = 0.3;
 
@@ -532,10 +519,9 @@ mod tests {
             .unwrap()
             .write_all(b"not json\n")
             .unwrap();
-        let mut h = load(&p);
+        // read back sorted, the broken line skipped
+        let h = load(&p);
         assert_eq!(h.iter().map(|e| e.finished).collect::<Vec<_>>(), [1, 2]);
-        save(&p, &mut h).unwrap();
-        assert_eq!(load(&p).len(), 2);
         std::fs::remove_file(&p).unwrap();
     }
 
