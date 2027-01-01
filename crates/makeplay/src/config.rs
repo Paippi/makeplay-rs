@@ -224,8 +224,10 @@ impl Config {
             path: path.into(),
             source,
         })?;
+        // absolute, so paths given on the command line can be matched against the library
         let base = path.parent().unwrap_or(Path::new("."));
-        Self::from_raw(raw, base)
+        let base = std::path::absolute(base).unwrap_or(base.to_path_buf());
+        Self::from_raw(raw, &base)
     }
 
     pub fn parse(text: &str, base: &Path) -> Result<Self, ConfigError> {

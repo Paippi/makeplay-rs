@@ -5,6 +5,14 @@ Versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor 
 the coordinator and its workers; the notes say when. `makeplay --version` also names the
 commit it was built from.
 
+## 0.2.4 – 2027-01-02
+
+- `makeplay plan`, `run` and `adopt` take paths relative to where you are (or to the
+  library) and folders. Before, a relative path made `plan` show, and `run` make, the
+  output at the top of the output folder instead of its place in it (#33).
+- `status --todo` also says `changed (subtitle files only, keeps its output)` for linked
+  videos whose only change is subtitle files (#33).
+
 ## 0.2.3 – 2027-01-01
 
 - `makeplay status --todo` lists videos in the order they'll be done (running, waiting

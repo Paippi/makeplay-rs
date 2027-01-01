@@ -646,6 +646,17 @@ fn subtitles_only_change(
             .map_or(!burns, |key| Some(key) == plan_key)
 }
 
+/// Whether `video` itself (not its subtitle files) is the one recorded for `profile`.
+pub fn video_unchanged(config: &Config, profile: &Profile, video: &Path) -> bool {
+    match (
+        SourceId::of(video),
+        load_state(&state_path(config, profile, video)),
+    ) {
+        (Ok(now), Some(previous)) => previous.source.same_video(&now),
+        _ => false,
+    }
+}
+
 /// Whether `video`'s existing output for `profile` stays right with `plan` although the
 /// video counts as changed (see [`unaffected_output`]).
 pub fn output_unaffected(config: &Config, profile: &Profile, video: &Path, plan: &Plan) -> bool {

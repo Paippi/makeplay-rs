@@ -320,18 +320,50 @@ fn default_config() -> PathBuf {
     config_home.map_or(here, |d| d.join("makeplay/makeplay.toml"))
 }
 
-/// The given files, or every video in the library.
+/// The given videos and the videos in the given folders, or every video in the library.
+/// Paths may be absolute, or relative to the current folder or the library; they must be
+/// in the library, as outputs mirror their place in it.
 fn videos(config: &Config, files: Vec<PathBuf>) -> Result<Vec<PathBuf>, ()> {
-    if !files.is_empty() {
-        return Ok(files);
-    }
     let exclude: Vec<_> = config
         .profiles
         .iter()
         .map(|p| p.output_dir.clone())
         .collect();
-    library::scan(&config.library, &exclude)
-        .map_err(|e| eprintln!("error: can't scan {}: {e}", config.library.display()))
+    let scan = |dir: &Path| {
+        library::scan(dir, &exclude)
+            .map_err(|e| eprintln!("error: can't scan {}: {e}", dir.display()))
+    };
+    if files.is_empty() {
+        return scan(&config.library);
+    }
+    let mut found = Vec::new();
+    for file in files {
+        let Some(path) = in_library(config, &file) else {
+            eprintln!(
+                "error: {} isn't in the library ({})",
+                file.display(),
+                config.library.display()
+            );
+            return Err(());
+        };
+        if path.is_dir() {
+            found.extend(scan(&path)?);
+        } else {
+            found.push(path);
+        }
+    }
+    Ok(found)
+}
+
+/// `path` (absolute, or relative to the current folder or the library) as an existing
+/// absolute path in the library.
+fn in_library(config: &Config, path: &Path) -> Option<PathBuf> {
+    [
+        std::path::absolute(path).unwrap_or(path.to_path_buf()),
+        config.library.join(path),
+    ]
+    .into_iter()
+    .find(|p| p.exists() && p.starts_with(&config.library))
 }
 
 /// Look at the videos in `queue` as they come, side by side up to the pool's capacity,
@@ -374,14 +406,7 @@ fn dispatch(
 fn prioritize(config: &Config, paths: Vec<PathBuf>) -> ExitCode {
     let mut found = Vec::new();
     for path in paths {
-        let candidates = [
-            std::path::absolute(&path).unwrap_or(path.clone()),
-            config.library.join(&path),
-        ];
-        match candidates
-            .iter()
-            .find(|p| p.exists() && p.starts_with(&config.library))
-        {
+        match in_library(config, &path).as_ref() {
             Some(p) if p.is_dir() || library::is_video(p) => {
                 if !found.contains(p) {
                     found.push(p.clone());
