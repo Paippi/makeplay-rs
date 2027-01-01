@@ -96,6 +96,21 @@ struct Saved {
     inputs: Vec<PathBuf>,
     output: PathBuf,
     finish: Option<Finish>,
+    /// When the worker started it, in seconds since 1970, so a restart doesn't lose it.
+    #[serde(default)]
+    started: Option<u64>,
+}
+
+/// An `Instant` as seconds since 1970, and back.
+fn to_unix(t: Instant) -> u64 {
+    crate::history::now().saturating_sub(t.elapsed().as_secs())
+}
+
+fn from_unix(secs: u64) -> Instant {
+    let ago = crate::history::now().saturating_sub(secs);
+    Instant::now()
+        .checked_sub(Duration::from_secs(ago))
+        .unwrap_or_else(Instant::now)
 }
 
 #[derive(Default)]
@@ -258,6 +273,10 @@ impl Pool {
                         false,
                     );
                     e.start();
+                    // it's been running since before the restart
+                    if let Some(started) = s.started {
+                        e.started = Some(from_unix(started));
+                    }
                     e
                 });
             }
@@ -266,7 +285,7 @@ impl Pool {
         Ok(self)
     }
 
-    fn save(&self, lease: u64, worker: &str, job: &Job) {
+    fn save(&self, lease: u64, worker: &str, job: &Job, started: Option<Instant>) {
         let Some(dir) = &self.jobs_dir else { return };
         let saved = Saved {
             lease,
@@ -275,6 +294,7 @@ impl Pool {
             inputs: job.inputs.clone(),
             output: job.output.clone(),
             finish: job.finish.clone(),
+            started: started.map(to_unix),
         };
         let text = serde_json::to_string_pretty(&saved).expect("serializes");
         if let Err(e) = std::fs::write(dir.join(format!("{lease}.json")), text) {
@@ -612,7 +632,7 @@ impl Pool {
                     seen: Instant::now(),
                 };
                 e.start();
-                self.save(lease, worker, &e.job);
+                self.save(lease, worker, &e.job, e.started);
                 (self.log)(&format!("{}: converting on {worker}", e.job.spec.label));
                 break Some(Offer {
                     lease,
@@ -1006,8 +1026,27 @@ mod tests {
             .unwrap();
         assert_eq!(std::fs::read_dir(&jobs).unwrap().count(), 1, "saved");
 
+        // pretend it was handed out ten minutes ago
+        let file = std::fs::read_dir(&jobs)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let mut saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let handed_out = saved["started"].as_u64().expect("start time saved");
+        assert!(handed_out.abs_diff(crate::history::now()) <= 2);
+        saved["started"] = (handed_out - 600).into();
+        std::fs::write(&file, saved.to_string()).unwrap();
+
         // after a restart: the worker carries on, its input is served
         let after = Arc::new(restart(&jobs, LEASE));
+        let running = after.status().running;
+        assert!(
+            (599..=602).contains(&running[0].elapsed_secs),
+            "still started ten minutes ago: {running:?}"
+        );
         assert!(after.worker_heartbeat(offer.lease, None));
         assert_eq!(
             after.worker_file(offer.lease, true, 0),
