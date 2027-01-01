@@ -175,11 +175,11 @@ fn need(config: &Config, video: &Path) -> u8 {
 }
 
 /// `files` in the order to look at them: most needed first, path order within each group
-/// (so a season comes out episode by episode).
-pub fn by_need(config: &Config, files: Vec<PathBuf>) -> Vec<PathBuf> {
+/// (so a season comes out episode by episode), each with whether it needs work.
+pub fn by_need(config: &Config, files: Vec<PathBuf>) -> Vec<(PathBuf, bool)> {
     let mut ranked: Vec<(u8, PathBuf)> = files.into_iter().map(|f| (need(config, &f), f)).collect();
     ranked.sort();
-    ranked.into_iter().map(|(_, f)| f).collect()
+    ranked.into_iter().map(|(n, f)| (f, n < 3)).collect()
 }
 
 /// Where `makeplay prioritize` leaves videos for the running watch, one path per line.

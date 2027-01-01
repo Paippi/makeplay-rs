@@ -278,7 +278,14 @@ fn main() -> ExitCode {
                 retry_failed: false,
                 pool: Some(&pool),
             };
-            let queue = Queue::default();
+            let queue = Arc::new(Queue::default());
+            let (q, library) = (Arc::clone(&queue), config.library.clone());
+            pool.set_next_up(move || {
+                q.next_up(5)
+                    .iter()
+                    .map(|p| p.strip_prefix(&library).unwrap_or(p).display().to_string())
+                    .collect()
+            });
             std::thread::scope(|scope| {
                 scope.spawn(|| dispatch(&config, run_opts, &pool, &queue));
                 let result = watch(&config, opts, &queue, |paths| {

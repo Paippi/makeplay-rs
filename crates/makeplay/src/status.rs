@@ -600,20 +600,24 @@ pub fn render(s: &Summary, failed: bool, todo: bool, warnings: bool) -> String {
             Some(_) => {}
         }
     }
-    if !c.waiting.is_empty() {
-        let next: Vec<String> = c
-            .waiting
-            .iter()
-            .take(3)
-            .map(|l| short(l, several, 40))
-            .collect();
-        let more = if c.waiting.len() > 3 { ", …" } else { "" };
-        let _ = writeln!(
-            out,
-            "  waiting: {}   next: {}{more}",
-            c.waiting.len(),
-            next.join(", ")
-        );
+    // jobs made and waiting for a worker, then the queue's head
+    let next: Vec<(String, bool)> = c
+        .waiting
+        .iter()
+        .map(|l| (short(l, several, 60), true))
+        .chain(c.next_up.iter().map(|l| (short(l, 1, 60), false)))
+        .collect();
+    if !next.is_empty() {
+        let _ = writeln!(out, "\nnext up");
+        for (label, waiting) in next.iter().take(5) {
+            let _ = match waiting {
+                true => writeln!(out, "  {label:<60}  waiting for a worker"),
+                false => writeln!(out, "  {label}"),
+            };
+        }
+        if c.waiting.len() > 5 {
+            let _ = writeln!(out, "  … {} more waiting", c.waiting.len() - 5);
+        }
     }
     let problems: Vec<_> = c
         .workers
@@ -704,6 +708,7 @@ mod tests {
                     },
                 ],
                 waiting: vec!["tv/S/E3.mkv: livingroom".into()],
+                next_up: vec!["tv/T/E1.mkv".into(), "tv/S/E4.mkv".into()],
             }),
             coordinator_error: None,
             estimate: Estimate::default(),
@@ -724,7 +729,11 @@ workers
   pc       E1                                                 43%  ~12m 0s left
   server   idle
   laptop   E2                                                preparing subtitles (running 30s)
-  waiting: 1   next: E3
+
+next up
+  E3                                                            waiting for a worker
+  E1
+  E4
 
 problems
   server   Arial falls back to DejaVu Sans

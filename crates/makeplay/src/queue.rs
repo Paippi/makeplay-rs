@@ -12,7 +12,8 @@ use std::time::Duration;
 
 #[derive(Default)]
 struct Inner {
-    items: VecDeque<PathBuf>,
+    /// Videos, and whether they're known to need work (not just a check).
+    items: VecDeque<(PathBuf, bool)>,
     queued: HashSet<PathBuf>,
     /// For "[i/n]" in messages: taken and added since the queue last ran empty.
     taken: usize,
@@ -30,30 +31,36 @@ impl Queue {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Add `paths` at the back, in their order; ones already queued keep their place.
-    pub fn push_back(&self, paths: impl IntoIterator<Item = PathBuf>) {
+    /// Add videos at the back, in their order, each with whether it's known to need work;
+    /// ones already queued keep their place.
+    pub fn push_back(&self, videos: impl IntoIterator<Item = (PathBuf, bool)>) {
         let mut q = self.lock();
-        for p in paths {
+        for (p, work) in videos {
             if q.queued.insert(p.clone()) {
-                q.items.push_back(p);
+                q.items.push_back((p, work));
                 q.added += 1;
+            } else if work {
+                if let Some(item) = q.items.iter_mut().find(|(x, _)| *x == p) {
+                    item.1 = true;
+                }
             }
         }
         self.cond.notify_all();
     }
 
-    /// Put `paths` at the front, in their order, moving them up if already queued.
+    /// Put `paths` at the front, in their order, moving them up if already queued. They're
+    /// taken to need work.
     pub fn push_front(&self, paths: impl IntoIterator<Item = PathBuf>) {
         let paths: Vec<PathBuf> = paths.into_iter().collect();
         let mut q = self.lock();
         for p in paths.iter().rev() {
             if q.queued.contains(p) {
-                q.items.retain(|x| x != p);
+                q.items.retain(|(x, _)| x != p);
             } else {
                 q.queued.insert(p.clone());
                 q.added += 1;
             }
-            q.items.push_front(p.clone());
+            q.items.push_front((p.clone(), true));
         }
         self.cond.notify_all();
     }
@@ -68,7 +75,7 @@ impl Queue {
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
         }
-        let p = q.items.pop_front()?;
+        let (p, _) = q.items.pop_front()?;
         q.queued.remove(&p);
         q.taken += 1;
         let place = (q.taken, q.added);
@@ -77,6 +84,17 @@ impl Queue {
             q.added = 0;
         }
         Some((p, place.0, place.1))
+    }
+
+    /// The first `n` videos that need work, in order (what `makeplay status` shows).
+    pub fn next_up(&self, n: usize) -> Vec<PathBuf> {
+        let q = self.lock();
+        q.items
+            .iter()
+            .filter(|(_, work)| *work)
+            .take(n)
+            .map(|(p, _)| p.clone())
+            .collect()
     }
 
     pub fn len(&self) -> usize {
@@ -101,13 +119,20 @@ mod tests {
     #[test]
     fn front_and_back() {
         let q = Queue::default();
-        q.push_back(["a", "b", "c"].map(PathBuf::from));
-        q.push_back(["b", "d"].map(PathBuf::from)); // b keeps its place
+        let work = |names: &[&str], w: bool| {
+            names
+                .iter()
+                .map(move |n| (PathBuf::from(n), w))
+                .collect::<Vec<_>>()
+        };
+        q.push_back(work(&["a", "b", "c"], false));
+        q.push_back(work(&["b", "d"], true)); // b keeps its place, now known to need work
         q.push_front(["c", "x"].map(PathBuf::from)); // c moves up, x is new
         assert_eq!(q.len(), 5);
+        assert_eq!(q.next_up(3), ["c", "x", "b"].map(PathBuf::from));
         assert_eq!(take(&q), ["c:1/5", "x:2/5", "a:3/5", "b:4/5", "d:5/5"]);
         // counting starts over once empty
-        q.push_back([PathBuf::from("e")]);
+        q.push_back([(PathBuf::from("e"), false)]);
         assert_eq!(take(&q), ["e:1/1"]);
         assert!(q.is_empty());
     }
@@ -118,7 +143,7 @@ mod tests {
         let q2 = std::sync::Arc::clone(&q);
         let t = std::thread::spawn(move || q2.pop(Duration::from_secs(5)));
         std::thread::sleep(Duration::from_millis(100));
-        q.push_back([PathBuf::from("late")]);
+        q.push_back([(PathBuf::from("late"), true)]);
         assert_eq!(t.join().unwrap().unwrap().0, PathBuf::from("late"));
         assert_eq!(q.pop(Duration::from_millis(10)), None);
     }

@@ -5,6 +5,12 @@ Versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor 
 the coordinator and its workers; the notes say when. `makeplay --version` also names the
 commit it was built from.
 
+## 0.2.1 – 2027-01-01
+
+- `makeplay status` shows what's next up: jobs waiting for a worker, then the first
+  videos in the watch mode's queue that need work, so you can see `makeplay prioritize`
+  take effect (#29).
+
 ## 0.2.0 – 2027-01-01
 
 Other machines can convert, and the watch mode gets smarter about what to do and when.
