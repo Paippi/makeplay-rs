@@ -131,3 +131,4 @@ systemd files in `contrib/`, and how to read the logs. ADR-0012 has the design.
   and fully tested.
 - `crates/makeplay`: the program: configuration, library scanning, and running.
 - `docs/adr`: architecture decision records.
+- `CHANGELOG.md`: what changed in each version.
