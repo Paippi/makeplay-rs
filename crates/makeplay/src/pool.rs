@@ -66,6 +66,27 @@ struct Entry {
     superseded: bool,
 }
 
+/// Outputs that jobs from before a restart are still making (a worker carries them on).
+fn held_outputs(inner: &Inner) -> Vec<PathBuf> {
+    inner
+        .jobs
+        .values()
+        .filter(|e| !e.owned && matches!(e.state, State::Leased { .. } | State::Uploading { .. }))
+        .filter_map(|e| e.job.finish.as_ref().map(|f| f.output.clone()))
+        .collect()
+}
+
+/// A waiting job for an output a job from before a restart is still making is held back:
+/// when that one is done, the run looks again ([`SUPERSEDED`]) rather than converting the
+/// same video twice at once.
+fn is_held(e: &Entry, held: &[PathBuf]) -> bool {
+    e.owned
+        && e.job
+            .finish
+            .as_ref()
+            .is_some_and(|f| held.contains(&f.output))
+}
+
 /// [`Pool::convert`]'s error when a job from before a restart (carried on by a worker)
 /// made the job's output while it waited. Its run decides again from what's recorded
 /// now: the result may be all it needed (only unused subtitle files changed meanwhile),
@@ -571,7 +592,9 @@ impl Pool {
                     })
                     .count()
             };
+            let held = held_outputs(&inner);
             let entry = inner.jobs.get_mut(&id).expect("only removed here");
+            let held = is_held(entry, &held);
             match entry.state.clone() {
                 State::Waiting if entry.superseded => {
                     (self.log)(&format!(
@@ -581,7 +604,7 @@ impl Pool {
                     inner.jobs.remove(&id);
                     return Err(SUPERSEDED.into());
                 }
-                State::Waiting if here_free && (entry.here_only || !worker_can) => {
+                State::Waiting if here_free && !held && (entry.here_only || !worker_can) => {
                     entry.state = State::Here;
                     entry.start();
                     let (job, live) = (Arc::clone(&entry.job), Arc::clone(&entry.live));
@@ -682,8 +705,10 @@ impl Pool {
                 break None;
             }
             let lease = inner.id();
+            let held = held_outputs(&inner);
             let found = inner.jobs.values_mut().find(|e| {
                 e.state == State::Waiting
+                    && !is_held(e, &held)
                     && !e.here_only
                     && !e.failed.iter().any(|(f, _)| f == worker)
                     && can_run(&e.needs, lacks)
@@ -1218,6 +1243,12 @@ mod tests {
         while after.lock().jobs.len() < 2 {
             std::thread::sleep(Duration::from_millis(10));
         }
+        // a free worker doesn't get it meanwhile: it's held until the old job is done
+        assert!(
+            after
+                .worker_next("laptop", &[], Duration::from_millis(200))
+                .is_none()
+        );
         upload(&after, offer.lease).unwrap();
         assert_eq!(run.join().unwrap().map(|c| c.by), Err(SUPERSEDED.into()));
         assert!(
