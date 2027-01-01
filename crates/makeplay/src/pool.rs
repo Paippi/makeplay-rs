@@ -159,6 +159,10 @@ pub struct Status {
     pub running: Vec<JobStatus>,
     /// Labels of jobs waiting for a worker, oldest first.
     pub waiting: Vec<String>,
+    /// The first videos in the watch mode's queue that need work, in order (library
+    /// paths); they become jobs when a worker is free.
+    #[serde(default)]
+    pub next_up: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -203,7 +207,10 @@ pub struct Pool {
     lease: Duration,
     jobs_dir: Option<PathBuf>,
     log: Box<dyn Fn(&str) + Send + Sync>,
+    next_up: Mutex<Option<NextUp>>,
 }
+
+type NextUp = Box<dyn Fn() -> Vec<String> + Send + Sync>;
 
 impl Pool {
     /// Only this machine converts, one video at a time.
@@ -229,6 +236,7 @@ impl Pool {
             lease: LEASE,
             jobs_dir: None,
             log: Box::new(log),
+            next_up: Mutex::new(None),
         }
     }
 
@@ -388,8 +396,20 @@ impl Pool {
         }
     }
 
+    /// Where `status` gets the videos next up (the watch mode's queue).
+    pub fn set_next_up(&self, f: impl Fn() -> Vec<String> + Send + Sync + 'static) {
+        *self.next_up.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(f));
+    }
+
     /// Workers, running jobs and the queue, for `makeplay status`.
     pub fn status(&self) -> Status {
+        let next_up = self
+            .next_up
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|f| f())
+            .unwrap_or_default();
         let mut inner = self.lock();
         self.forget_silent(&mut inner);
         let mut workers: Vec<WorkerStatus> = inner
@@ -403,6 +423,7 @@ impl Pool {
         workers.sort_by(|a, b| a.name.cmp(&b.name));
         let mut status = Status {
             workers,
+            next_up,
             ..Default::default()
         };
         for e in inner.jobs.values() {

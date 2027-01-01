@@ -54,7 +54,7 @@ the originals, saving their space. It probes every video and deletes those copie
 is rescanned every hour to catch anything missed. Videos whose output was deleted come
 first, then new ones, then changed ones, so a long redo doesn't hold up what you want to
 watch. Delete an output and its video is redone next; `makeplay prioritize <videos or
-folders>` puts others first. `contrib/makeplay.service` is a systemd
+folders>` puts others first; `makeplay status` shows what's next up. `contrib/makeplay.service` is a systemd
 user service for it, with setup steps in its comments.
 
 ```
