@@ -16,7 +16,8 @@ commit it was built from.
 - If a video's run made its own job anyway (its subtitle files changed meanwhile) and
   the job from before the restart finishes first, the run looks at the video again
   instead of converting it: only unused subtitle files changed means the result is kept,
-  a changed burned subtitle means converting again (#35).
+  a changed burned subtitle means converting again. Until then, that run's job isn't
+  given to another worker, so the video isn't converted twice at once (#35).
 
 ## 0.2.5 – 2027-01-02
 
