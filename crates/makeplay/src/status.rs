@@ -8,7 +8,7 @@ use crate::history::{
     self, HERE, Kind, Speeds, Streak, Totals, Work, estimate as estimate_time, long_duration,
 };
 use crate::library;
-use crate::pool::{JobStatus, Status};
+use crate::pool::{JobStatus, Status, WorkerStatus};
 use crate::priority::Priorities;
 use crate::report::duration;
 use crate::run::{Record, record};
@@ -688,15 +688,20 @@ pub fn render(s: &Summary, failed: bool, todo: bool, warnings: bool) -> String {
             let _ = writeln!(out, "  … {} more waiting", c.waiting.len() - 5);
         }
     }
+    // a worker on another version than the coordinator (it switches after its job)
+    let other_version = |w: &WorkerStatus| {
+        (!w.version.is_empty() && !c.version.is_empty() && w.version != c.version)
+            .then(|| format!("runs makeplay {}, the coordinator {}", w.version, c.version))
+    };
     let problems: Vec<_> = c
         .workers
         .iter()
-        .filter(|w| !w.problems.is_empty())
+        .filter(|w| !w.problems.is_empty() || other_version(w).is_some())
         .collect();
     if !problems.is_empty() {
         let _ = writeln!(out, "\nproblems");
         for w in problems {
-            for p in &w.problems {
+            for p in w.problems.iter().cloned().chain(other_version(w)) {
                 let _ = writeln!(out, "  {:<width$}  {p}", w.name);
             }
         }
@@ -707,7 +712,6 @@ pub fn render(s: &Summary, failed: bool, todo: bool, warnings: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pool::WorkerStatus;
 
     #[test]
     fn local_addresses() {
@@ -801,10 +805,12 @@ mod tests {
                     WorkerStatus {
                         name: "pc".into(),
                         problems: vec![],
+                        version: "0.3.1 (b)".into(),
                     },
                     WorkerStatus {
                         name: "server".into(),
                         problems: vec!["Arial falls back to DejaVu Sans".into()],
+                        version: "0.3.0 (a)".into(),
                     },
                 ],
                 running: vec![
@@ -819,6 +825,7 @@ mod tests {
                 ],
                 waiting: vec!["tv/S/E3.mkv: livingroom".into()],
                 next_up: vec!["tv/T/E1.mkv".into(), "tv/S/E4.mkv".into()],
+                version: "0.3.1 (b)".into(),
             }),
             coordinator_error: None,
             estimate: Estimate::default(),
@@ -847,6 +854,7 @@ next up
 
 problems
   server   Arial falls back to DejaVu Sans
+  server   runs makeplay 0.3.0 (a), the coordinator 0.3.1 (b)
 ";
         assert_eq!(text, expected, "\n{text}");
     }

@@ -160,6 +160,8 @@ struct Inner {
     seen: HashMap<String, Instant>,
     /// Problems each worker reported, to log changes.
     problems: HashMap<String, Vec<String>>,
+    /// Each worker's makeplay version, as it last said.
+    versions: HashMap<String, String>,
     /// What each worker lacks, as it last said.
     lacks: HashMap<String, Vec<Lack>>,
 }
@@ -197,12 +199,18 @@ pub struct Status {
     /// they become jobs when a worker is free.
     #[serde(default)]
     pub next_up: Vec<String>,
+    /// The coordinator's makeplay version.
+    #[serde(default)]
+    pub version: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkerStatus {
     pub name: String,
     pub problems: Vec<String>,
+    /// Its makeplay version (empty if it didn't say).
+    #[serde(default)]
+    pub version: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -219,12 +227,14 @@ pub struct JobStatus {
 
 /// A finished conversion: who did it, and how long it took once started (preparation
 /// included, waiting for a worker not).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct Converted {
     pub by: Option<String>,
     pub secs: f64,
     /// Warnings about the result, e.g. fonts that were replaced.
     pub warnings: Vec<String>,
+    /// Keep until the result is recorded (ADR-0019).
+    pub finishing: crate::selfupdate::Finishing,
 }
 
 /// A job offered to a worker.
@@ -435,6 +445,21 @@ impl Pool {
         }
     }
 
+    /// Run `f` (switching to a new version, ADR-0019) if nothing would be lost now: no
+    /// output being uploaded, none waiting to be recorded. Returns whether it ran.
+    pub fn when_quiet(&self, f: impl FnOnce()) -> bool {
+        let inner = self.lock();
+        let busy = inner
+            .jobs
+            .values()
+            .any(|e| matches!(e.state, State::Uploading { .. } | State::Done { .. }));
+        if busy || crate::selfupdate::finishing() > 0 {
+            return false;
+        }
+        f();
+        true
+    }
+
     /// Where `status` gets the videos next up (the watch mode's queue).
     pub fn set_next_up(&self, f: impl Fn() -> Vec<String> + Send + Sync + 'static) {
         *self.next_up.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(f));
@@ -457,12 +482,14 @@ impl Pool {
             .map(|name| WorkerStatus {
                 name: name.clone(),
                 problems: inner.problems.get(name).cloned().unwrap_or_default(),
+                version: inner.versions.get(name).cloned().unwrap_or_default(),
             })
             .collect();
         workers.sort_by(|a, b| a.name.cmp(&b.name));
         let mut status = Status {
             workers,
             next_up,
+            version: crate::selfupdate::VERSION.to_owned(),
             ..Default::default()
         };
         for e in inner.jobs.values() {
@@ -510,6 +537,18 @@ impl Pool {
         (self.log)(&format!(
             "worker {worker} gets only jobs it can do properly until that's fixed (restart it after fixing)"
         ));
+    }
+
+    /// A worker's makeplay version, logged when it's new or changes (ADR-0019).
+    pub fn worker_version(&self, worker: &str, version: &str) {
+        if version.is_empty() {
+            return; // from before versions were told
+        }
+        let mut inner = self.lock();
+        let before = inner.versions.insert(worker.to_owned(), version.to_owned());
+        if before.as_deref() != Some(version) {
+            (self.log)(&format!("worker {worker} runs makeplay {version}"));
+        }
     }
 
     /// Warnings about a worker's result (fonts that were replaced).
@@ -635,6 +674,8 @@ impl Pool {
                         by: Some(worker),
                         secs,
                         warnings,
+                        // taken under the pool's lock, so `when_quiet` sees it
+                        finishing: crate::selfupdate::Finishing::new(),
                     });
                 }
                 State::WorkerFailed { worker, error } => {

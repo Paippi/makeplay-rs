@@ -113,6 +113,20 @@ without a finished conversion yet. To start it off with earlier conversions:
 journalctl --user -u makeplay -o short-unix | makeplay history import
 ```
 
+## Updating
+
+Replace the program file; the running makeplays switch by themselves (ADR-0019):
+
+- on the server, copy the new binary next to the old one and rename it over it
+  (`mv makeplay.new makeplay`, never copy over a running binary);
+- on the PC, `cargo install --locked --path crates/makeplay`.
+
+The coordinator switches within seconds, once no result is being uploaded; workers carry
+on meanwhile, as through any restart. Each worker switches when it's between jobs, so no
+conversion is lost. A new binary that doesn't start (`--version` fails) is left alone, with
+a line in the log. `makeplay status` lists a worker still on another version than the
+coordinator under `problems`, until it finishes its job.
+
 ## Reading the logs
 
 `journalctl --user -u makeplay -f` on the server:
@@ -127,6 +141,8 @@ journalctl --user -u makeplay -o short-unix | makeplay history import
 | `worker pc: Arial falls back to …` | The worker lacks fonts or libass; it only gets jobs it can do until fixed and restarted. |
 | `on pc: "<font>" was drawn with …` | A font in burned-in subtitles was replaced: check that episode. |
 | `failed on pc (…), trying another worker` | A worker's FFmpeg failed; another one tries. |
+| `worker pc runs makeplay 0.3.1 (…)` | The version a worker connected with, or switched to. |
+| `makeplay was updated; switching to the new version` | The program file was replaced (ADR-0019). |
 
 On a worker, `journalctl --user -u makeplay-worker -f` shows `converting …`, `done in …`,
 outages of the coordinator, and any `problem:` found at startup.

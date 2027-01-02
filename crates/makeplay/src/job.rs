@@ -172,14 +172,22 @@ pub struct Finish {
     pub history: Option<(PathBuf, crate::history::Entry)>,
 }
 
+/// Write `path` through a hidden temporary file next to it, renamed into place: it's
+/// either the old or the new contents, never half of the new.
+pub fn write_atomically(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = dir.join(format!(".{name}.tmp"));
+    std::fs::write(&tmp, contents)?;
+    std::fs::rename(&tmp, path)
+}
+
 impl Finish {
     pub fn apply(&self, partial: &Path) -> Result<(), String> {
         std::fs::rename(partial, &self.output)
             .map_err(|e| format!("can't create {}: {e}", self.output.display()))?;
-        if let Some(dir) = self.state_file.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        }
-        std::fs::write(&self.state_file, &self.state)
+        write_atomically(&self.state_file, self.state.as_bytes())
             .map_err(|e| format!("can't save state {}: {e}", self.state_file.display()))
     }
 }

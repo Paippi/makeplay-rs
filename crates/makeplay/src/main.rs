@@ -276,11 +276,32 @@ fn main() -> ExitCode {
                     println!("problem on this machine: {}", p.message);
                 }
             }
+            // a replaced program file: switch to the new version once nothing would be
+            // lost (ADR-0019); workers carry on meanwhile, as through a restart
+            if let Some(mut program) = makeplay::selfupdate::Program::current() {
+                let pool = Arc::clone(&pool);
+                std::thread::spawn(move || {
+                    loop {
+                        std::thread::sleep(Duration::from_secs(5));
+                        if program.replaced() {
+                            pool.when_quiet(|| {
+                                println!("makeplay was updated; switching to the new version");
+                                // returns only if it failed (and said so)
+                                let _ = program.switch();
+                            });
+                        }
+                    }
+                });
+            }
             let removed = remove_partials(&config, &pool.leased_outputs());
             if removed > 0 {
                 println!("removed {removed} partial files from an interrupted run");
             }
-            println!("watching {}", config.library.display());
+            println!(
+                "watching {} (makeplay {})",
+                config.library.display(),
+                makeplay::selfupdate::VERSION
+            );
             let opts = WatchOptions {
                 settle: Duration::from_secs(settle),
                 rescan: Duration::from_secs(rescan * 60),
@@ -777,6 +798,7 @@ fn worker(server: String, token_file: &Path, name: Option<String>) -> ExitCode {
         server,
         token,
         name,
+        switch: true,
     }) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
