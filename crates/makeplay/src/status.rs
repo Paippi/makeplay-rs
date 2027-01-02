@@ -2,7 +2,7 @@
 
 use crate::analyze::analyze;
 use crate::config::Config;
-use crate::coordinator::read_token;
+use crate::coordinator::{local_address, read_token};
 use crate::fontstore::{self, FontStore};
 use crate::history::{
     self, HERE, Kind, Speeds, Streak, Totals, Work, estimate as estimate_time, long_duration,
@@ -187,8 +187,10 @@ fn estimate(
         Some(s) => s.workers.iter().map(|w| w.name.clone()).collect(),
         None => Vec::new(),
     };
-    let here = config.coordinator.as_ref().is_none_or(|c| c.local_jobs > 0);
-    if here {
+    // built-in workers (ADR-0018) are among the coordinator's; without one to ask, the
+    // built-in one is assumed
+    let builtin = config.coordinator.as_ref().is_none_or(|c| c.local_jobs > 0);
+    if builtin && workers.is_empty() {
         workers.push(HERE.to_owned());
     }
     let (known, unknown): (Vec<String>, Vec<String>) =
@@ -382,24 +384,6 @@ fn ask(config: &Config) -> Option<Result<Status, String>> {
             .read_json::<Status>()
             .map_err(|e| format!("bad answer from the coordinator: {e}"))
     })())
-}
-
-/// Where to reach a coordinator listening on `listen` from the same machine: an
-/// unspecified address (all interfaces) becomes the loopback address of the same family.
-/// Host names are used as they are.
-fn local_address(listen: &str) -> String {
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-    match listen.parse::<SocketAddr>() {
-        Ok(mut a) if a.ip().is_unspecified() => {
-            a.set_ip(match a.ip() {
-                IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
-                IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
-            });
-            a.to_string()
-        }
-        Ok(a) => a.to_string(),
-        Err(_) => listen.to_owned(),
-    }
 }
 
 /// `tv/Show/Season 1/Show - S01E04 - Title.mkv: profile` -> `Show - S01E04 - Title`

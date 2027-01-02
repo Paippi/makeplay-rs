@@ -7,9 +7,11 @@ and a faster desktop PC that helps while it's on.
 ## The idea
 
 - **The coordinator** (`makeplay watch` with a `[coordinator]` section) scans the library,
-  decides what to convert, hands jobs to workers and serves them the videos over HTTP. With
-  `local_jobs = 0` it converts nothing itself, so it can run at normal priority and answer
-  workers promptly even when the server's disk is busy.
+  decides what to convert, hands jobs to workers and serves them the videos over HTTP. It
+  never converts itself (ADR-0018). `local_jobs` starts workers inside its own process;
+  with `local_jobs = 0` there are none, so it can run at normal priority and answer
+  workers promptly even when the server's disk is busy, and a restart of it doesn't stop
+  a conversion.
 - **A worker on the server** (`makeplay worker`, at idle priority) converts with whatever
   the server has left over.
 - **A worker on the PC** converts while the PC is on. Workers need FFmpeg and fonts, but no

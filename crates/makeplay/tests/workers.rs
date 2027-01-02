@@ -379,7 +379,7 @@ fn fonts_and_subtitles_are_read_over_http() {
 
     let port = port();
     let token = "0123456789abcdef0123".to_string();
-    let pool = Arc::new(Pool::new(0, |_| {}));
+    let pool = Arc::new(Pool::new(|_| {}));
     makeplay::coordinator::start(
         &format!("127.0.0.1:{port}"),
         token.clone(),
@@ -576,6 +576,148 @@ encode = {{ crf = 30, preset = "slower" }}
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+/// The evening of duplicate conversions (0.2.5–0.2.8): a prioritized video whose worker
+/// carries on through a coordinator restart, while a subtitle file it doesn't use
+/// arrives, and a second worker is free. It's converted once, by the first worker.
+#[test]
+fn a_restart_doesnt_convert_a_video_twice() {
+    if !has_ffmpeg() {
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("makeplay-twice-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let lib = root.join("lib");
+    std::fs::create_dir_all(&lib).unwrap();
+    ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=s=1280x720:r=25:d=60",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=d=60",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        &lib.join("long.mkv").display().to_string(),
+    ]);
+    std::fs::write(root.join("token"), "0123456789abcdef0123\n").unwrap();
+    let port = port();
+    std::fs::write(
+        root.join("makeplay.toml"),
+        format!(
+            r#"library = "lib"
+
+[coordinator]
+listen = "127.0.0.1:{port}"
+token_file = "token"
+local_jobs = 0
+
+[profiles.small]
+output_dir = "small"
+device = {{ containers = ["mp4"], video = [{{ codec = "h264", max_level = "3.0", max_bit_depth = 8, modes = [{{ max_width = 640, max_height = 480, max_fps = 30 }}] }}], audio = [{{ codec = "aac", max_channels = 2 }}] }}
+encode = {{ crf = 30, preset = "slower" }}
+"#
+        ),
+    )
+    .unwrap();
+
+    let coordinator = Running::start(&["-c", "makeplay.toml", "watch"], &root);
+    let server = format!("http://127.0.0.1:{port}");
+    let worker = |name: &str| {
+        Running::start(
+            &[
+                "worker",
+                "--server",
+                &server,
+                "--token-file",
+                "token",
+                "--name",
+                name,
+            ],
+            &root,
+        )
+    };
+    let pc = worker("pc");
+    let wait_for = |what: &dyn Fn() -> bool, secs: u64, context: &dyn Fn() -> String| {
+        let started = Instant::now();
+        while !what() {
+            assert!(
+                started.elapsed() < Duration::from_secs(secs),
+                "{}",
+                context()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    wait_for(&|| pc.output().contains("converting long.mkv"), 30, &|| {
+        pc.output()
+    });
+    // asked for (so it's first after a restart, and found by the scan too), and a
+    // subtitle file it doesn't use arrives: after the restart its run is other work
+    let asked = Command::new(env!("CARGO_BIN_EXE_makeplay"))
+        .args(["-c", "makeplay.toml", "prioritize", "lib/long.mkv"])
+        .current_dir(&root)
+        .status()
+        .unwrap();
+    assert!(asked.success());
+    std::thread::sleep(Duration::from_secs(2));
+    std::fs::write(
+        lib.join("long.fi.srt"),
+        "1\n00:00:00,000 --> 00:00:01,000\nMoi\n",
+    )
+    .unwrap();
+
+    drop(coordinator);
+    let coordinator = Running::start(&["-c", "makeplay.toml", "watch"], &root);
+    // a second worker, free the whole time
+    let server_worker = worker("server");
+
+    let output = lib.join("small/long.mp4");
+    let context = || {
+        format!(
+            "coordinator:\n{}\npc:\n{}\nserver:\n{}",
+            coordinator.output(),
+            pc.output(),
+            server_worker.output()
+        )
+    };
+    wait_for(&|| output.exists(), 120, &context);
+    // the run decides again once the pc's job has made the output
+    let state = lib.join("small/.makeplay/long.mkv.json");
+    wait_for(
+        &|| std::fs::read_to_string(&state).is_ok_and(|s| s.contains("long.fi.srt")),
+        30,
+        &context,
+    );
+    let log = coordinator.output();
+    assert_eq!(
+        log.matches("long.mkv: small transcode").count(),
+        1,
+        "one run after the restart: {}",
+        context()
+    );
+    assert!(
+        !server_worker.output().contains("converting long.mkv"),
+        "{}",
+        context()
+    );
+    assert_eq!(
+        pc.output().matches("converting long.mkv").count(),
+        1,
+        "{}",
+        context()
+    );
+    drop((pc, server_worker, coordinator));
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 #[test]
 fn burning_goes_to_workers_with_fonts() {
     if !has_ffmpeg() {
@@ -743,7 +885,9 @@ encode = {{ crf = 30, preset = "veryslow" }}
 
     // nothing running yet
     let out = status(&[]);
-    assert!(out.contains("library lib: 2 videos"), "{out}");
+    // the library as an absolute path, though the configuration gives it relatively
+    let heading = format!("library {}: 2 videos", lib.display());
+    assert!(out.contains(&heading), "{out}");
     assert!(out.contains("to do           2"), "{out}");
     assert!(out.contains("can't reach the coordinator"), "{out}");
 

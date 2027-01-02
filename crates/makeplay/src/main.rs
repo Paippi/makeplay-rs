@@ -236,9 +236,12 @@ fn main() -> ExitCode {
         Command::Worker { .. } => unreachable!("handled above"),
         Command::Watch { settle, rescan } => {
             // Workers first: one may be waiting to carry on with a job from before a
-            // restart, and its input must be served again soon.
+            // restart, and its input must be served again soon. Conversions always go to workers (ADR-0018): without a [coordinator], one
+            // built into this process; with one, `local_jobs` built-in ones besides any
+            // `makeplay worker`s.
+            let builtin = config.coordinator.as_ref().map_or(1, |c| c.local_jobs);
             let pool = match &config.coordinator {
-                None => Arc::new(Pool::local()),
+                None => makeplay::coordinator::local_pool(),
                 Some(c) => {
                     let token = match read_token(&c.token_file) {
                         Ok(t) => t,
@@ -247,25 +250,31 @@ fn main() -> ExitCode {
                             return ExitCode::FAILURE;
                         }
                     };
-                    let pool = match Pool::new(c.local_jobs, |m| println!("{m}"))
-                        .with_jobs_dir(c.jobs_dir.clone())
-                    {
-                        Ok(p) => Arc::new(p),
-                        Err(e) => {
-                            eprintln!("error: {e}");
-                            return ExitCode::FAILURE;
-                        }
-                    };
-                    if let Err(e) = coordinator::start(&c.listen, token, Arc::clone(&pool)) {
-                        eprintln!("error: {e}");
-                        return ExitCode::FAILURE;
-                    }
+                    let pool =
+                        match Pool::new(|m| println!("{m}")).with_jobs_dir(c.jobs_dir.clone()) {
+                            Ok(p) => Arc::new(p),
+                            Err(e) => {
+                                eprintln!("error: {e}");
+                                return ExitCode::FAILURE;
+                            }
+                        };
+                    let address =
+                        match coordinator::start(&c.listen, token.clone(), Arc::clone(&pool)) {
+                            Ok(a) => a,
+                            Err(e) => {
+                                eprintln!("error: {e}");
+                                return ExitCode::FAILURE;
+                            }
+                        };
                     println!("taking workers on {}", c.listen);
+                    coordinator::start_builtin_workers(&address, &token, c.local_jobs);
                     pool
                 }
             };
-            for p in makeplay::fonts::check() {
-                println!("problem on this machine: {}", p.message);
+            if builtin > 0 {
+                for p in makeplay::fonts::check() {
+                    println!("problem on this machine: {}", p.message);
+                }
             }
             let removed = remove_partials(&config, &pool.leased_outputs());
             if removed > 0 {
@@ -363,6 +372,7 @@ fn in_library(config: &Config, path: &Path) -> Option<PathBuf> {
         std::path::absolute(path).unwrap_or(path.to_path_buf()),
         config.library.join(path),
     ]
+    .map(|p| makeplay::config::lexical(&p))
     .into_iter()
     .find(|p| p.exists() && p.starts_with(&config.library))
 }
@@ -514,12 +524,13 @@ fn prioritize(config: &Config, paths: Vec<PathBuf>) -> ExitCode {
 /// slot (connected workers). Returns how many profile outputs were made and how many
 /// failed.
 fn process(config: &Config, opts: RunOptions, files: &[PathBuf]) -> (usize, usize) {
+    // without a pool: this process's own coordinator and built-in worker (ADR-0018)
     let local;
     let pool = match opts.pool {
         Some(p) => p,
         None => {
-            local = Pool::local();
-            &local
+            local = makeplay::coordinator::local_pool();
+            &*local
         }
     };
     let opts = RunOptions {
@@ -593,7 +604,12 @@ fn process_one(config: &Config, opts: RunOptions, file: &Path, prefix: &str) -> 
                 by,
                 missing_fonts,
             } => {
-                let on = by.as_ref().map(|w| format!(" on {w}")).unwrap_or_default();
+                // a built-in worker (ADR-0018) is this machine: no need to say
+                let on = by
+                    .as_ref()
+                    .filter(|w| !w.starts_with(makeplay::history::HERE))
+                    .map(|w| format!(" on {w}"))
+                    .unwrap_or_default();
                 let missing = if missing_fonts.is_empty() {
                     String::new()
                 } else {

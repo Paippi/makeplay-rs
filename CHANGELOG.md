@@ -5,6 +5,30 @@ Versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor 
 the coordinator and its workers; the notes say when. `makeplay --version` also names the
 commit it was built from.
 
+## 0.3.0 – 2027-01-02
+
+Only workers convert (ADR-0018).
+
+- The coordinator never converts itself. `local_jobs` starts workers built into its
+  process instead, the same as `makeplay worker` and reaching it over HTTP on this
+  machine; without a `[coordinator]`, and for `makeplay run`, makeplay starts its own
+  coordinator on the loopback address with one built-in worker. Every conversion gets
+  leases, progress, retries, restart handling and superseding (#38).
+- A job that fails on a worker goes to another worker, or fails the video; it's no longer
+  converted on the coordinator instead (#38).
+- A run that decided on a video while a job from before a restart was finishing it looks
+  again instead of converting it a second time, and a job its run is about to drop for
+  that reason is no longer handed to a free worker in the meantime (#38).
+- `-c makeplay.toml` (a file name without a folder) left the library path relative, so
+  paths given to `prioritize`, `plan`, `run` and `adopt` weren't found in it (#38).
+
+### Upgrading
+
+The configuration doesn't change. Conversions on the server now use one more write of
+each output (uploaded to the coordinator, then put in place); with `local_jobs = 0` and a
+`makeplay worker` service, as in docs/workers.md, nothing changes. Workers and the
+coordinator still speak protocol 2.
+
 ## 0.2.8 – 2027-01-02
 
 - The watch mode never has two runs of one video at once. After a restart, a video that

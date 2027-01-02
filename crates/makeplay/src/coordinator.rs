@@ -56,9 +56,14 @@ pub fn read_token(path: &Path) -> Result<String, String> {
     Ok(token)
 }
 
-/// Listen on `listen` and serve workers from `pool` in the background.
-pub fn start(listen: &str, token: String, pool: Arc<Pool>) -> Result<(), String> {
+/// Listen on `listen` and serve workers from `pool` in the background. Returns the
+/// address it listens on (with the port chosen, for port 0).
+pub fn start(listen: &str, token: String, pool: Arc<Pool>) -> Result<String, String> {
     let server = Server::http(listen).map_err(|e| format!("can't listen on {listen}: {e}"))?;
+    let address = server
+        .server_addr()
+        .to_ip()
+        .map_or_else(|| listen.to_owned(), |a| a.to_string());
     let token = Arc::new(token);
     // notice workers that went away without saying so (switched off)
     let p = Arc::clone(&pool);
@@ -74,7 +79,73 @@ pub fn start(listen: &str, token: String, pool: Arc<Pool>) -> Result<(), String>
             std::thread::spawn(move || handle(request, &pool, &token));
         }
     });
-    Ok(())
+    Ok(address)
+}
+
+/// Where a process on this machine reaches a coordinator listening on `listen`: an
+/// unspecified address (all interfaces) becomes the loopback address of the same family.
+/// Host names are used as they are.
+pub fn local_address(listen: &str) -> String {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+    match listen.parse::<SocketAddr>() {
+        Ok(mut a) if a.ip().is_unspecified() => {
+            a.set_ip(match a.ip() {
+                IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+                IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+            });
+            a.to_string()
+        }
+        Ok(a) => a.to_string(),
+        Err(_) => listen.to_owned(),
+    }
+}
+
+/// Start `n` workers built into this process (ADR-0018), reaching the coordinator at
+/// `address` (as it listens) with `token`. Named `here`, `here 2`, … in the log and the
+/// history.
+pub fn start_builtin_workers(address: &str, token: &str, n: usize) {
+    for i in 1..=n {
+        crate::worker::start_builtin(crate::worker::WorkerOptions {
+            server: format!("http://{}", local_address(address)),
+            token: token.to_owned(),
+            name: if i == 1 {
+                crate::history::HERE.to_owned()
+            } else {
+                format!("{} {i}", crate::history::HERE)
+            },
+        });
+    }
+}
+
+/// A random token for a coordinator only this process uses.
+fn random_token() -> String {
+    let mut bytes = [0u8; 16];
+    let read = File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes));
+    if read.is_err() {
+        // no /dev/urandom: the address and time still make it hard to guess, and it's
+        // only reachable from this machine
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        bytes = (t ^ u128::from(std::process::id())).to_le_bytes();
+    }
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A coordinator only this process uses, on this machine's loopback address, with one
+/// built-in worker: for `makeplay run`, and `makeplay watch` without a `[coordinator]`
+/// section (ADR-0018). Started on first use; the same one after that.
+pub fn local_pool() -> Arc<Pool> {
+    static POOL: std::sync::OnceLock<Arc<Pool>> = std::sync::OnceLock::new();
+    Arc::clone(POOL.get_or_init(|| {
+        let pool = Arc::new(Pool::new(|_| {}));
+        let token = random_token();
+        match start("127.0.0.1:0", token.clone(), Arc::clone(&pool)) {
+            Ok(address) => start_builtin_workers(&address, &token, 1),
+            Err(e) => eprintln!("error: can't start the built-in worker: {e}"),
+        }
+        pool
+    }))
 }
 
 fn status(code: u16) -> Response<std::io::Empty> {

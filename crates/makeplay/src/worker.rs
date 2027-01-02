@@ -26,6 +26,17 @@ const HEARTBEAT: Duration = Duration::from_secs(10);
 const OUTAGE: Duration = Duration::from_secs(300);
 
 static STOP: AtomicBool = AtomicBool::new(false);
+/// Built-in workers (ADR-0018) leave the telling to the coordinator's log.
+static QUIET: AtomicBool = AtomicBool::new(false);
+
+/// `println!`, unless this is a built-in worker.
+macro_rules! say {
+    ($($arg:tt)*) => {
+        if !QUIET.load(Ordering::Relaxed) {
+            println!($($arg)*);
+        }
+    };
+}
 
 fn stopping() -> bool {
     STOP.load(Ordering::Relaxed)
@@ -147,10 +158,25 @@ impl Client {
     }
 }
 
-/// Ask for and convert jobs until stopped.
+/// Ask for and convert jobs until stopped (SIGTERM, Ctrl-C): `makeplay worker`.
 pub fn run(opts: WorkerOptions) -> Result<(), String> {
     ctrlc::set_handler(|| STOP.store(true, Ordering::Relaxed))
         .map_err(|e| format!("can't handle signals: {e}"))?;
+    serve(opts)
+}
+
+/// A worker built into a coordinator's process (ADR-0018): the same worker, reaching the
+/// coordinator over HTTP on this machine, in the background until the process ends.
+pub fn start_builtin(opts: WorkerOptions) {
+    QUIET.store(true, Ordering::Relaxed);
+    std::thread::spawn(move || {
+        if let Err(e) = serve(opts) {
+            eprintln!("built-in worker stopped: {e}");
+        }
+    });
+}
+
+fn serve(opts: WorkerOptions) -> Result<(), String> {
     let config = Agent::config_builder()
         .http_status_as_error(false)
         .timeout_connect(Some(Duration::from_secs(10)))
@@ -164,10 +190,10 @@ pub fn run(opts: WorkerOptions) -> Result<(), String> {
         problems: fonts::check(),
     });
     for p in &client.problems {
-        println!("problem: {}", p.message);
+        say!("problem: {}", p.message);
     }
 
-    println!("worker {}: taking jobs from {}", opts.name, client.server);
+    say!("worker {}: taking jobs from {}", opts.name, client.server);
     let mut failures = 0u32;
     while !stopping() {
         // Ask in the background, so stopping doesn't wait for the long poll to end.
@@ -187,7 +213,7 @@ pub fn run(opts: WorkerOptions) -> Result<(), String> {
         match answer {
             Ok(offer) => {
                 if failures > 0 {
-                    println!("connected to the coordinator again");
+                    say!("connected to the coordinator again");
                 }
                 failures = 0;
                 if let Some(offer) = offer {
@@ -202,7 +228,7 @@ pub fn run(opts: WorkerOptions) -> Result<(), String> {
             Err(AskError::Fatal(e)) => return Err(e),
             Err(AskError::Again(e)) => {
                 if failures == 0 {
-                    println!("can't reach the coordinator ({e}); retrying");
+                    say!("can't reach the coordinator ({e}); retrying");
                 }
                 failures += 1;
                 nap(Duration::from_secs((5 * u64::from(failures)).min(60)));
@@ -217,7 +243,7 @@ pub fn run(opts: WorkerOptions) -> Result<(), String> {
     })
     .expect("serializes");
     let _ = client.post("bye", &bye);
-    println!("stopped");
+    say!("stopped");
     Ok(())
 }
 
@@ -267,20 +293,20 @@ impl Drop for WorkDir {
 fn work(client: &Client, offer: Offer) {
     let Offer { lease, job } = offer;
     let started = Instant::now();
-    println!("converting {}", job.label);
+    say!("converting {}", job.label);
     match convert(client, lease, &job) {
-        Ok(true) => println!(
+        Ok(true) => say!(
             "done in {}: {}",
             crate::report::duration(started.elapsed()),
             job.label
         ),
-        Ok(false) => println!("the coordinator took {} back", job.label),
+        Ok(false) => say!("the coordinator took {} back", job.label),
         Err(e) if stopping() => {
             let _ = client.post(&format!("leases/{lease}/release"), "");
-            println!("stopping: gave {} back ({e})", job.label);
+            say!("stopping: gave {} back ({e})", job.label);
         }
         Err(e) => {
-            println!("FAILED {}: {e}", job.label);
+            say!("FAILED {}: {e}", job.label);
             let _ = client.post(&format!("leases/{lease}/fail"), &e);
         }
     }
@@ -384,7 +410,7 @@ impl Heartbeats {
         match client.post(&format!("leases/{lease}/heartbeat"), &body) {
             Ok(200) => {
                 if self.unreachable_since.take().is_some() {
-                    println!("the coordinator is back; carrying on");
+                    say!("the coordinator is back; carrying on");
                 }
                 Beat::Ok
             }
@@ -393,7 +419,7 @@ impl Heartbeats {
                 // The coordinator may be restarting: it keeps the job, and FFmpeg
                 // reconnects too. A long outage means it's gone.
                 let since = *self.unreachable_since.get_or_insert_with(|| {
-                    println!("can't reach the coordinator; carrying on for now");
+                    say!("can't reach the coordinator; carrying on for now");
                     Instant::now()
                 });
                 if since.elapsed() >= OUTAGE {
@@ -458,7 +484,7 @@ fn convert(client: &Client, lease: u64, job: &JobSpec) -> Result<bool, String> {
             let warnings = fonts::substitutions(&fonts, &dir.0.join("fonts"));
             if !warnings.is_empty() {
                 for w in &warnings {
-                    println!("{}: {w}", job.label);
+                    say!("{}: {w}", job.label);
                 }
                 let body = serde_json::to_string(&warnings).expect("serializes");
                 let _ = client.post(&format!("leases/{lease}/warnings"), &body);
@@ -474,7 +500,7 @@ fn convert(client: &Client, lease: u64, job: &JobSpec) -> Result<bool, String> {
         match client.upload(lease, &file) {
             Ok(ours) => return Ok(ours),
             Err(e) if started.elapsed() < OUTAGE && !stopping() => {
-                println!("upload failed ({e}), retrying");
+                say!("upload failed ({e}), retrying");
                 nap(Duration::from_secs(10));
             }
             Err(e) => return Err(format!("can't upload: {e}")),
