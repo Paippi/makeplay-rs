@@ -132,8 +132,10 @@ pub fn append(path: &Path, entry: &Entry) -> Result<(), String> {
         .append(true)
         .open(path)
         .map_err(|e| format!("can't write {}: {e}", path.display()))?;
-    let line = serde_json::to_string(entry).expect("serializes");
-    writeln!(f, "{line}").map_err(|e| format!("can't write {}: {e}", path.display()))
+    // one write, so a line is never half written
+    let line = serde_json::to_string(entry).expect("serializes") + "\n";
+    f.write_all(line.as_bytes())
+        .map_err(|e| format!("can't write {}: {e}", path.display()))
 }
 
 /// Every entry in the history file, oldest first. Unreadable lines are skipped.

@@ -5,6 +5,17 @@ Versions follow [Semantic Versioning](https://semver.org/). Before 1.0, a minor 
 the coordinator and its workers; the notes say when. `makeplay --version` also names the
 commit it was built from.
 
+## 0.3.1 – 2027-01-02
+
+- `makeplay watch` and `makeplay worker` switch to a new version by themselves when their
+  program file is replaced: the coordinator within seconds (once no result is being
+  uploaded), each worker between jobs. Same process and service; a new binary that
+  doesn't start is left alone (ADR-0019, #39).
+- Workers tell the coordinator their version: it's logged, and `status` lists a worker on
+  another version than the coordinator under `problems` (#39).
+- State files are written to a temporary file and renamed into place, and history lines
+  are written in one go, so neither is ever half written (#39).
+
 ## 0.3.0 – 2027-01-02
 
 Only workers convert (ADR-0018).

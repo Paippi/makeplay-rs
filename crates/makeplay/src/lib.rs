@@ -20,6 +20,7 @@ pub mod prune;
 pub mod queue;
 pub mod report;
 pub mod run;
+pub mod selfupdate;
 pub mod status;
 pub mod watch;
 pub mod worker;

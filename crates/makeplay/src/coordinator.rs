@@ -40,6 +40,9 @@ pub struct Hello {
     /// The worker's own description of its problems, for the log.
     #[serde(default)]
     pub problems: Vec<String>,
+    /// Its makeplay version, for the log and `status`.
+    #[serde(default)]
+    pub version: String,
 }
 
 /// Read the shared token from a file (its first line).
@@ -113,6 +116,8 @@ pub fn start_builtin_workers(address: &str, token: &str, n: usize) {
             } else {
                 format!("{} {i}", crate::history::HERE)
             },
+            // it switches with the coordinator it's part of
+            switch: false,
         });
     }
 }
@@ -290,6 +295,7 @@ fn next(mut request: Request, pool: &Pool) {
         return;
     }
     pool.worker_problems(&hello.worker, &hello.problems);
+    pool.worker_version(&hello.worker, &hello.version);
     match pool.worker_next(&hello.worker, &hello.lacks, POLL) {
         None => {
             let _ = request.respond(status(204));

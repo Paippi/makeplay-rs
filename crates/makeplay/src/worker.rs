@@ -56,6 +56,9 @@ pub struct WorkerOptions {
     pub token: String,
     /// This worker's name in the coordinator's log.
     pub name: String,
+    /// Switch to a new version of makeplay between jobs when its program file is
+    /// replaced (ADR-0019).
+    pub switch: bool,
 }
 
 enum AskError {
@@ -92,6 +95,7 @@ impl Client {
             worker: name.to_owned(),
             lacks: self.problems.iter().map(|p| p.lack).collect(),
             problems: self.problems.iter().map(|p| p.message.clone()).collect(),
+            version: crate::selfupdate::VERSION.to_owned(),
         };
         let mut response = self
             .agent
@@ -193,9 +197,36 @@ fn serve(opts: WorkerOptions) -> Result<(), String> {
         say!("problem: {}", p.message);
     }
 
-    say!("worker {}: taking jobs from {}", opts.name, client.server);
+    say!(
+        "worker {} (makeplay {}): taking jobs from {}",
+        opts.name,
+        crate::selfupdate::VERSION,
+        client.server
+    );
+    let bye = serde_json::to_string(&Hello {
+        protocol: PROTOCOL,
+        worker: opts.name.clone(),
+        lacks: vec![],
+        problems: vec![],
+        version: crate::selfupdate::VERSION.to_owned(),
+    })
+    .expect("serializes");
+    // between jobs, a replaced program file means a new version to switch to (ADR-0019)
+    let mut program = if opts.switch {
+        crate::selfupdate::Program::current()
+    } else {
+        None
+    };
     let mut failures = 0u32;
     while !stopping() {
+        if let Some(p) = program.as_mut()
+            && p.replaced()
+        {
+            say!("makeplay was updated; switching to the new version");
+            let _ = client.post("bye", &bye);
+            // returns only if it failed (and said so): carry on as we are
+            let _ = p.switch();
+        }
         // Ask in the background, so stopping doesn't wait for the long poll to end.
         let (tx, rx) = std::sync::mpsc::channel();
         let (c, name) = (Arc::clone(&client), opts.name.clone());
@@ -235,13 +266,6 @@ fn serve(opts: WorkerOptions) -> Result<(), String> {
             }
         }
     }
-    let bye = serde_json::to_string(&Hello {
-        protocol: PROTOCOL,
-        worker: opts.name.clone(),
-        lacks: vec![],
-        problems: vec![],
-    })
-    .expect("serializes");
     let _ = client.post("bye", &bye);
     say!("stopped");
     Ok(())

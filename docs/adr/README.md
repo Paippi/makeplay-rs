@@ -25,3 +25,4 @@ record that supersedes the old one. Copy [`template.md`](template.md) to
 | [0016](0016-font-store.md) | A store of fonts from the library | Accepted |
 | [0017](0017-queue-order.md) | What the watch mode does first | Accepted |
 | [0018](0018-workers-only.md) | Only workers convert | Accepted |
+| [0019](0019-switching-to-a-new-version.md) | Switching to a new version by itself | Accepted |

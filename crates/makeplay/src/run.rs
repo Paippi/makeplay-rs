@@ -144,11 +144,14 @@ pub(crate) fn load_state(path: &Path) -> Option<State> {
     serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
 }
 
+/// Written to a temporary file and renamed into place, so a state is never half written
+/// (a crash, or switching to a new version).
 fn save_state(path: &Path, state: &State) -> std::io::Result<()> {
-    std::fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))?;
-    std::fs::write(
+    crate::job::write_atomically(
         path,
-        serde_json::to_string_pretty(state).expect("state serializes"),
+        serde_json::to_string_pretty(state)
+            .expect("state serializes")
+            .as_bytes(),
     )
 }
 
@@ -307,6 +310,7 @@ fn run<'a>(
                 let _ = std::fs::remove_file(old);
             }
         }
+        let mut finishing: Option<crate::selfupdate::Finishing> = None;
         let failed_embed = embed_error
             .as_ref()
             .filter(|_| embed::embeddable(&analysis, a).is_some());
@@ -382,17 +386,24 @@ fn run<'a>(
                     Vec::new()
                 };
                 convert(&analysis, plan, &a.output, label, finish, extra_fonts, pool).map(|done| {
+                    let crate::pool::Converted {
+                        by,
+                        secs,
+                        warnings,
+                        finishing: f,
+                    } = done;
+                    // kept until the state is saved below (ADR-0019)
+                    finishing = Some(f);
                     let entry = history::Entry {
                         finished: history::now(),
-                        worker: done.by.clone().unwrap_or_else(|| history::HERE.into()),
-                        secs: done.secs,
+                        worker: by.clone().unwrap_or_else(|| history::HERE.into()),
+                        secs,
                         ..template
                     };
                     if let Err(e) = history::append(&config.history, &entry) {
                         eprintln!("{e}");
                     }
-                    let mut missing_fonts: Vec<String> = done
-                        .warnings
+                    let mut missing_fonts: Vec<String> = warnings
                         .iter()
                         .filter_map(|w| crate::fonts::missing_family(w))
                         .collect();
@@ -401,7 +412,7 @@ fn run<'a>(
                     Outcome::Converted {
                         output: a.output.clone(),
                         elapsed: started.elapsed(),
-                        by: done.by,
+                        by,
                         missing_fonts,
                     }
                 })
@@ -452,6 +463,7 @@ fn run<'a>(
         };
         save_state(&state_file, &state)
             .map_err(|e| format!("can't save state {}: {e}", state_file.display()))?;
+        drop(finishing);
         *outcome = Some(done);
     }
     Ok(outcomes
