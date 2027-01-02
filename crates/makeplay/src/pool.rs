@@ -1,13 +1,15 @@
-//! Conversion slots: this machine's own, plus one per connected worker (ADR-0012).
+//! Conversion slots: one per connected worker (ADR-0012, ADR-0018). The coordinator never
+//! converts itself; conversions on its own machine are done by a worker too (a
+//! `makeplay worker` service, or one built into the process, reached the same way).
 //!
-//! A video's conversion calls [`Pool::convert`], which waits for a free slot. Workers ask
+//! A video's conversion calls [`Pool::convert`], which waits for a worker. Workers ask
 //! for jobs through the coordinator's HTTP server, which calls the `worker_*` methods. A
 //! job handed to a worker is leased: it goes back to the queue when the worker stops
-//! sending heartbeats, gives it back, or (if its FFmpeg fails) is converted here instead.
+//! sending heartbeats or gives it back, and to another worker if its FFmpeg fails.
 //!
 //! Leased jobs are saved in the jobs folder, so after a restart the coordinator still
 //! knows them: their workers carry on, and the job is matched up again when the scan
-//! gets to its video, or finished here if the result arrives first.
+//! gets to its video, or finished by the coordinator if the result arrives first.
 
 use crate::fonts::{Lack, needs};
 use crate::job::{Finish, Job, JobSpec, Progress, SharedLive};
@@ -19,13 +21,15 @@ use std::time::{Duration, Instant};
 
 /// A worker silent this long has lost its job.
 pub const LEASE: Duration = Duration::from_secs(60);
+/// How long an output made by a job from before a restart sends a run that makes a new
+/// job for it to look again: longer than deciding on a video takes.
+const MADE_RECENTLY: Duration = Duration::from_secs(600);
 /// A worker counts as connected this long after its last request.
 const SEEN: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, PartialEq)]
 enum State {
     Waiting,
-    Here,
     Leased {
         lease: u64,
         worker: String,
@@ -47,8 +51,6 @@ enum State {
 struct Entry {
     job: Arc<Job>,
     state: State,
-    /// A worker failed it, and this machine converts: only it may try now.
-    here_only: bool,
     /// Workers it failed on, with their errors. They aren't offered it again.
     failed: Vec<(String, String)>,
     /// A video's run is waiting for it. Jobs restored after a restart have no owner until
@@ -99,7 +101,6 @@ impl Entry {
             needs: needs(&job.spec.args),
             job: Arc::new(job),
             state,
-            here_only: false,
             failed: Vec::new(),
             owned,
             started: None,
@@ -151,7 +152,9 @@ fn from_unix(secs: u64) -> Instant {
 struct Inner {
     jobs: BTreeMap<u64, Entry>,
     next_id: u64,
-    here_busy: usize,
+    /// Outputs jobs from before a restart made without a run, and when: a run that
+    /// decided on its video before that (and so makes its job only now) looks again.
+    made_after_restart: HashMap<PathBuf, Instant>,
     /// Workers waiting for a job right now, with what they lack.
     idle: Vec<(String, Vec<Lack>)>,
     seen: HashMap<String, Instant>,
@@ -234,7 +237,6 @@ pub struct Offer {
 pub struct Pool {
     inner: Mutex<Inner>,
     cond: Condvar,
-    here: usize,
     lease: Duration,
     jobs_dir: Option<PathBuf>,
     log: Box<dyn Fn(&str) + Send + Sync>,
@@ -244,14 +246,8 @@ pub struct Pool {
 type NextUp = Box<dyn Fn() -> Vec<String> + Send + Sync>;
 
 impl Pool {
-    /// Only this machine converts, one video at a time.
-    pub fn local() -> Self {
-        Self::new(1, |_| {})
-    }
-
-    /// `here` conversions on this machine at once, plus connected workers. `log` gets
-    /// messages about workers.
-    pub fn new(here: usize, log: impl Fn(&str) + Send + Sync + 'static) -> Self {
+    /// Conversions go to connected workers. `log` gets messages about workers.
+    pub fn new(log: impl Fn(&str) + Send + Sync + 'static) -> Self {
         // Lease ids keep growing across restarts, so a worker's old lease can't be
         // mistaken for a new one.
         let now = std::time::SystemTime::now()
@@ -263,7 +259,6 @@ impl Pool {
                 ..Default::default()
             }),
             cond: Condvar::new(),
-            here,
             lease: LEASE,
             jobs_dir: None,
             log: Box::new(log),
@@ -384,12 +379,12 @@ impl Pool {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// How many conversions can run at once now: this machine's slots plus connected
-    /// workers. At least 1, so videos are still looked at (and wait for a worker).
+    /// How many conversions can run at once now: one per connected worker. At least 1,
+    /// so videos are still looked at (and wait for a worker).
     pub fn capacity(&self) -> usize {
         let mut inner = self.lock();
         self.forget_silent(&mut inner);
-        (self.here + inner.seen.len()).max(1)
+        inner.seen.len().max(1)
     }
 
     /// Forget workers that haven't been heard from in a while, logging it, and restored
@@ -476,7 +471,6 @@ impl Pool {
                     status.waiting.push(e.job.spec.label.clone());
                     continue;
                 }
-                State::Here => None,
                 State::Leased { worker, .. }
                 | State::Uploading { worker, .. }
                 | State::Done { worker }
@@ -541,8 +535,8 @@ impl Pool {
         self.cond.notify_all();
     }
 
-    /// Run `job` on a free slot, waiting for one. Returns the worker that did it, or
-    /// `None` for this machine. On success the output file exists.
+    /// Run `job` on a worker, waiting for one. Returns the worker that did it. On success
+    /// the output file exists.
     pub fn convert(&self, job: Job) -> Result<Converted, String> {
         let mut inner = self.lock();
         // A worker may already be converting it, since before a restart.
@@ -566,6 +560,20 @@ impl Pool {
                 id
             }
             None => {
+                // a job from before a restart may have made the output while this run was
+                // deciding: it looks again rather than converting it twice
+                inner
+                    .made_after_restart
+                    .retain(|_, t| t.elapsed() < MADE_RECENTLY);
+                if let Some(f) = &job.finish
+                    && inner.made_after_restart.remove(&f.output).is_some()
+                {
+                    (self.log)(&format!(
+                        "{}: made by another job meanwhile; looking again",
+                        job.spec.label
+                    ));
+                    return Err(SUPERSEDED.into());
+                }
                 let id = inner.id();
                 inner.jobs.insert(id, Entry::new(job, State::Waiting, true));
                 id
@@ -573,12 +581,6 @@ impl Pool {
         };
         self.cond.notify_all();
         loop {
-            let here_free = inner.here_busy < self.here;
-            // a waiting worker able to run it gets it rather than this machine
-            let worker_can = {
-                let needs = &inner.jobs[&id].needs;
-                inner.idle.iter().any(|(_, lacks)| can_run(needs, lacks))
-            };
             // connected workers that can run it and haven't failed on it yet
             let others = {
                 let e = &inner.jobs[&id];
@@ -592,9 +594,7 @@ impl Pool {
                     })
                     .count()
             };
-            let held = held_outputs(&inner);
             let entry = inner.jobs.get_mut(&id).expect("only removed here");
-            let held = is_held(entry, &held);
             match entry.state.clone() {
                 State::Waiting if entry.superseded => {
                     (self.log)(&format!(
@@ -604,32 +604,7 @@ impl Pool {
                     inner.jobs.remove(&id);
                     return Err(SUPERSEDED.into());
                 }
-                State::Waiting if here_free && !held && (entry.here_only || !worker_can) => {
-                    entry.state = State::Here;
-                    entry.start();
-                    let (job, live) = (Arc::clone(&entry.job), Arc::clone(&entry.live));
-                    let started = Instant::now();
-                    inner.here_busy += 1;
-                    drop(inner);
-                    let result = job.run_here(&live);
-                    let mut i = self.lock();
-                    i.here_busy -= 1;
-                    i.jobs.remove(&id);
-                    self.cond.notify_all();
-                    drop(i);
-                    let secs = started.elapsed().as_secs_f64();
-                    return result.map(|warnings| {
-                        for w in &warnings {
-                            (self.log)(&format!("{}: {w}", job.spec.label));
-                        }
-                        Converted {
-                            by: None,
-                            secs,
-                            warnings,
-                        }
-                    });
-                }
-                State::Waiting if !entry.failed.is_empty() && self.here == 0 && others == 0 => {
+                State::Waiting if !entry.failed.is_empty() && others == 0 => {
                     let failures: Vec<String> = entry
                         .failed
                         .iter()
@@ -663,15 +638,8 @@ impl Pool {
                     });
                 }
                 State::WorkerFailed { worker, error } => {
-                    let next = if self.here > 0 {
-                        // this machine's result is what's been tested
-                        entry.here_only = true;
-                        "converting here instead"
-                    } else {
-                        "trying another worker"
-                    };
                     (self.log)(&format!(
-                        "{}: failed on {worker} ({error}), {next}",
+                        "{}: failed on {worker} ({error}), trying another worker",
                         entry.job.spec.label
                     ));
                     entry.failed.push((worker, error));
@@ -708,8 +676,8 @@ impl Pool {
             let held = held_outputs(&inner);
             let found = inner.jobs.values_mut().find(|e| {
                 e.state == State::Waiting
+                    && !e.superseded
                     && !is_held(e, &held)
-                    && !e.here_only
                     && !e.failed.iter().any(|(f, _)| f == worker)
                     && can_run(&e.needs, lacks)
             });
@@ -870,6 +838,9 @@ impl Pool {
                     && let Some(f) = &job.finish
                 {
                     self.supersede_others(&mut inner, &f.output);
+                    inner
+                        .made_after_restart
+                        .insert(f.output.clone(), Instant::now());
                 }
                 match &result {
                     Ok(()) => (self.log)(&format!(
@@ -943,7 +914,7 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
-    /// A job whose local run writes a tiny file with FFmpeg.
+    /// A job (what it runs doesn't matter: the tests play the workers).
     fn job(dir: &std::path::Path, name: &str) -> Job {
         std::fs::create_dir_all(dir).unwrap();
         Job {
@@ -975,13 +946,6 @@ mod tests {
         d
     }
 
-    fn has_ffmpeg() -> bool {
-        std::process::Command::new("ffmpeg")
-            .arg("-version")
-            .output()
-            .is_ok_and(|o| o.status.success())
-    }
-
     fn upload(pool: &Pool, lease: u64) -> Result<(), String> {
         pool.worker_upload(lease, |p| {
             std::fs::write(p, b"done").map_err(|e| e.to_string())
@@ -992,7 +956,7 @@ mod tests {
     fn connections_are_logged() {
         let log = Arc::new(Mutex::new(Vec::<String>::new()));
         let l = Arc::clone(&log);
-        let pool = Pool::new(1, move |m| l.lock().unwrap().push(m.to_owned()));
+        let pool = Pool::new(move |m| l.lock().unwrap().push(m.to_owned()));
         let short = Duration::from_millis(10);
         assert!(pool.worker_next("pc", &[], short).is_none());
         assert!(pool.worker_next("pc", &[], short).is_none());
@@ -1024,7 +988,7 @@ mod tests {
     #[test]
     fn a_waiting_worker_gets_the_job_and_delivers_it() {
         let d = dir("deliver");
-        let pool = Arc::new(Pool::new(1, |_| {}));
+        let pool = Arc::new(Pool::new(|_| {}));
         let p = Arc::clone(&pool);
         let worker = std::thread::spawn(move || {
             let offer = p
@@ -1037,11 +1001,10 @@ mod tests {
             assert!(!p.worker_heartbeat(offer.lease, None));
             assert!(upload(&p, offer.lease).is_err());
         });
-        // let the worker start waiting, so the job goes to it rather than here
         while pool.lock().idle.is_empty() {
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(pool.capacity(), 2);
+        assert_eq!(pool.capacity(), 1, "one worker");
         let j = job(&d, "a");
         let out = j.output.clone();
         assert_eq!(pool.convert(j).map(|c| c.by), Ok(Some("pc".into())));
@@ -1052,19 +1015,16 @@ mod tests {
 
     #[test]
     fn jobs_come_back_from_silent_or_stopping_workers() {
-        if !has_ffmpeg() {
-            return;
-        }
         let d = dir("back");
         let log = Arc::new(Mutex::new(Vec::<String>::new()));
         let l = Arc::clone(&log);
         let pool = Arc::new(
-            Pool::new(1, move |m| l.lock().unwrap().push(m.to_owned()))
+            Pool::new(move |m| l.lock().unwrap().push(m.to_owned()))
                 .with_lease(Duration::from_millis(300)),
         );
 
         // Two workers take the two jobs; one goes silent, the other gives its job back.
-        // Both are then converted here.
+        // A third then does both.
         let p = Arc::clone(&pool);
         let workers = std::thread::spawn(move || {
             let a = p
@@ -1078,6 +1038,12 @@ mod tests {
             // the silent worker comes back too late
             assert!(!p.worker_heartbeat(a.lease, None));
             assert!(upload(&p, a.lease).is_err());
+            for _ in 0..2 {
+                let offer = p
+                    .worker_next("steady", &[], Duration::from_secs(5))
+                    .unwrap();
+                upload(&p, offer.lease).unwrap();
+            }
         });
         while pool.lock().idle.is_empty() {
             std::thread::sleep(Duration::from_millis(10));
@@ -1085,8 +1051,9 @@ mod tests {
         let (j1, j2) = (job(&d, "one"), job(&d, "two"));
         let p = Arc::clone(&pool);
         let first = std::thread::spawn(move || p.convert(j1));
-        assert_eq!(pool.convert(j2).map(|c| c.by), Ok(None));
-        assert_eq!(first.join().unwrap().map(|c| c.by), Ok(None));
+        let steady = Ok(Some("steady".to_owned()));
+        assert_eq!(pool.convert(j2).map(|c| c.by), steady);
+        assert_eq!(first.join().unwrap().map(|c| c.by), steady);
         workers.join().unwrap();
         let log = log.lock().unwrap().join("\n");
         assert!(log.contains("silent stopped answering"), "{log}");
@@ -1095,34 +1062,25 @@ mod tests {
     }
 
     #[test]
-    fn failures_on_workers_are_retried_here() {
-        if !has_ffmpeg() {
-            return;
-        }
+    fn a_failure_on_the_only_worker_fails_the_video() {
         let d = dir("fail");
-        for here in [1, 0] {
-            let pool = Arc::new(Pool::new(here, |_| {}));
-            let p = Arc::clone(&pool);
-            let worker = std::thread::spawn(move || {
-                let offer = p.worker_next("pc", &[], Duration::from_secs(5)).unwrap();
-                p.worker_failed(offer.lease, "no libass".into());
-                // not offered again
-                assert!(
-                    p.worker_next("pc", &[], Duration::from_millis(200))
-                        .is_none()
-                );
-            });
-            while pool.lock().idle.is_empty() {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            let result = pool.convert(job(&d, "x"));
-            if here == 1 {
-                assert_eq!(result.map(|c| c.by), Ok(None));
-            } else {
-                assert!(result.is_err());
-            }
-            worker.join().unwrap();
+        let pool = Arc::new(Pool::new(|_| {}));
+        let p = Arc::clone(&pool);
+        let worker = std::thread::spawn(move || {
+            let offer = p.worker_next("pc", &[], Duration::from_secs(5)).unwrap();
+            p.worker_failed(offer.lease, "no libass".into());
+            // not offered again
+            assert!(
+                p.worker_next("pc", &[], Duration::from_millis(200))
+                    .is_none()
+            );
+        });
+        while pool.lock().idle.is_empty() {
+            std::thread::sleep(Duration::from_millis(10));
         }
+        let result = pool.convert(job(&d, "x"));
+        assert_eq!(result.map(|c| c.by), Err("failed on pc: no libass".into()));
+        worker.join().unwrap();
         let _ = std::fs::remove_dir_all(d);
     }
 
@@ -1139,7 +1097,7 @@ mod tests {
     }
 
     fn restart(jobs: &std::path::Path, lease: Duration) -> Pool {
-        Pool::new(0, |_| {})
+        Pool::new(|_| {})
             .with_lease(lease)
             .with_jobs_dir(jobs.to_path_buf())
             .unwrap()
@@ -1342,6 +1300,34 @@ mod tests {
     }
 
     #[test]
+    fn a_run_deciding_while_a_restored_job_makes_its_output_looks_again() {
+        let d = dir("deciding");
+        let jobs = d.join("jobs");
+        let before = Arc::new(restart(&jobs, LEASE));
+        let b = Arc::clone(&before);
+        let job = finishing_job(&d);
+        std::thread::spawn(move || b.convert(job));
+        let offer = before
+            .worker_next("pc", &[], Duration::from_secs(5))
+            .unwrap();
+        // after the restart the old job finishes before the run has made its job
+        let after = restart(&jobs, LEASE);
+        upload(&after, offer.lease).unwrap();
+        assert_eq!(
+            after.convert(finishing_job(&d)).map(|c| c.by),
+            Err(SUPERSEDED.into())
+        );
+        // looking again, it decided to convert after all: now it does
+        let a = Arc::new(after);
+        let p = Arc::clone(&a);
+        let run = std::thread::spawn(move || p.convert(finishing_job(&d)));
+        let offer = a.worker_next("pc", &[], Duration::from_secs(5)).unwrap();
+        upload(&a, offer.lease).unwrap();
+        assert_eq!(run.join().unwrap().map(|c| c.by), Ok(Some("pc".into())));
+        let _ = std::fs::remove_dir_all(dir("deciding"));
+    }
+
+    #[test]
     fn restored_jobs_finish_without_a_run() {
         let d = dir("finish");
         let jobs = d.join("jobs");
@@ -1399,11 +1385,8 @@ mod tests {
 
     #[test]
     fn jobs_go_to_workers_that_can_run_them() {
-        if !has_ffmpeg() {
-            return;
-        }
         let d = dir("lacks");
-        let pool = Arc::new(Pool::new(1, |_| {}));
+        let pool = Arc::new(Pool::new(|_| {}));
         // a worker without fonts is waiting
         let p = Arc::clone(&pool);
         let bare = std::thread::spawn(move || {
@@ -1412,7 +1395,7 @@ mod tests {
         while pool.lock().idle.is_empty() {
             std::thread::sleep(Duration::from_millis(10));
         }
-        // a job burning subtitles isn't offered to it, and doesn't wait for it either
+        // a job burning subtitles isn't offered to it, but to one that has fonts
         // (an argument mentioning the subtitles filter makes it count as burning)
         let mut burning = job(&d, "burn");
         let at = burning.spec.args.len() - 1;
@@ -1420,7 +1403,15 @@ mod tests {
             .spec
             .args
             .splice(at..at, ["-metadata".into(), "comment=subtitles=x".into()]);
-        assert_eq!(pool.convert(burning).map(|c| c.by), Ok(None));
+        let p = Arc::clone(&pool);
+        let full = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            let offer = p.worker_next("full", &[], Duration::from_secs(5)).unwrap();
+            upload(&p, offer.lease).unwrap();
+            offer.job.label
+        });
+        assert_eq!(pool.convert(burning).map(|c| c.by), Ok(Some("full".into())));
+        assert_eq!(full.join().unwrap(), "burn");
         // a plain one goes to it
         let p = Arc::clone(&pool);
         let plain = std::thread::spawn(move || p.convert(job(&dir("lacks2"), "plain")));
@@ -1433,9 +1424,9 @@ mod tests {
     }
 
     #[test]
-    fn without_local_slots_failures_go_to_other_workers() {
+    fn failures_go_to_other_workers() {
         let d = dir("others");
-        let pool = Arc::new(Pool::new(0, |_| {}));
+        let pool = Arc::new(Pool::new(|_| {}));
         // two workers: "pc" fails, "server" succeeds
         let p = Arc::clone(&pool);
         let pc = std::thread::spawn(move || {
@@ -1476,7 +1467,7 @@ mod tests {
             let offer = p.worker_next("pc", &[], Duration::from_secs(5)).unwrap();
             p.worker_failed(offer.lease, "pc broke".into());
         });
-        // (never run here: an argument naming the encoder is enough)
+        // (an argument naming the encoder is enough)
         let mut needs_x264 = job(&d, "z");
         needs_x264.spec.args.push("libx264".into());
         let result = pool.convert(needs_x264);

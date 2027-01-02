@@ -1,5 +1,5 @@
-//! Conversion jobs: an FFmpeg command with placeholders, runnable here or on a worker
-//! (ADR-0012).
+//! Conversion jobs: an FFmpeg command with placeholders, run by a worker (ADR-0012,
+//! ADR-0018).
 //!
 //! Arguments equal to `@input<n>` stand for the job's inputs (the source video and a
 //! subtitle sidecar), `@output` for the output file. Before the conversion, the job's
@@ -7,7 +7,7 @@
 //! current directory, where the conversion refers to them by relative paths.
 
 use serde::{Deserialize, Serialize};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -214,74 +214,6 @@ impl Job {
                 _ => self.key() == other.key(),
             },
             _ => self.key() == other.key(),
-        }
-    }
-
-    /// Run the job on this machine. Returns warnings about the result (fonts that were
-    /// replaced).
-    pub fn run_here(&self, live: &SharedLive) -> Result<Vec<String>, String> {
-        let report = |p: Progress| live.lock().unwrap_or_else(|e| e.into_inner()).report(p);
-        report(Progress {
-            preparing: true,
-            done_secs: None,
-        });
-        // FFmpeg runs in the working directory, so relative paths (a library given
-        // relative to the config file) must be made absolute.
-        let absolute = |p: &Path| {
-            std::path::absolute(p)
-                .unwrap_or_else(|_| p.to_path_buf())
-                .to_string_lossy()
-                .into_owned()
-        };
-        let inputs = Inputs {
-            path: &|n| self.inputs.get(n).map(|p| absolute(p)).unwrap_or_default(),
-            options: &[],
-        };
-        for step in &self.spec.prepare {
-            match step {
-                Step::Ffmpeg(args) => {
-                    let out = ffmpeg(&resolve(args, &inputs, ""), &self.work)
-                        .output()
-                        .map_err(|e| format!("can't run ffmpeg: {e}"))?;
-                    if !out.status.success() {
-                        return Err(format!(
-                            "can't prepare subtitles: {}",
-                            last_lines(&out.stderr)
-                        ));
-                    }
-                }
-                Step::Fonts { input, dir } => {
-                    dump_fonts(&(inputs.path)(*input), &[], &self.work.join(dir))?;
-                }
-            }
-        }
-        report(Progress::default());
-        let mut args: Vec<String> = PROGRESS_ARGS.map(String::from).to_vec();
-        args.extend(resolve(&self.spec.args, &inputs, &absolute(&self.output)));
-        let mut child = ffmpeg(&args, &self.work)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("can't run ffmpeg: {e}"))?;
-        read_progress(&mut child, Arc::clone(live));
-        let mut stderr = Vec::new();
-        if let Some(mut e) = child.stderr.take() {
-            let _ = e.read_to_end(&mut stderr);
-        }
-        let status = child.wait().map_err(|e| format!("can't run ffmpeg: {e}"))?;
-        let out = std::process::Output {
-            status,
-            stdout: Vec::new(),
-            stderr,
-        };
-        if out.status.success() {
-            Ok(crate::fonts::substitutions(
-                &String::from_utf8_lossy(&out.stderr),
-                &self.work.join("fonts"),
-            ))
-        } else {
-            let _ = std::fs::remove_file(&self.output);
-            Err(format!("ffmpeg failed: {}", last_lines(&out.stderr)))
         }
     }
 

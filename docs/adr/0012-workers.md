@@ -1,6 +1,6 @@
 # 0012. Workers: other machines convert over HTTP while they're online
 
-- **Status:** Accepted
+- **Status:** Accepted; the coordinator converting itself is replaced by ADR-0018
 - **Date:** 2026-12-29
 
 ## Context

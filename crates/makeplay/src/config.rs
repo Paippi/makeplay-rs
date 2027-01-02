@@ -188,7 +188,8 @@ pub struct Coordinator {
     pub listen: String,
     /// Absolute path of the file holding the shared token.
     pub token_file: PathBuf,
-    /// Conversions this machine runs itself at the same time (0: workers only).
+    /// Workers built into the coordinator's process (ADR-0018), reaching it over HTTP
+    /// like any other (0: only `makeplay worker`s convert).
     pub local_jobs: usize,
     /// Where jobs handed to workers are saved, to carry on after a restart.
     pub jobs_dir: PathBuf,
@@ -214,6 +215,22 @@ pub struct Profile {
     pub embed_into_original: bool,
 }
 
+/// `path` without `.` and `..` components (`/a/b/../c/.` -> `/a/c`), without looking at
+/// the file system.
+pub fn lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 impl Config {
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
@@ -224,9 +241,13 @@ impl Config {
             path: path.into(),
             source,
         })?;
+        let base = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
         // absolute, so paths given on the command line can be matched against the library
-        let base = path.parent().unwrap_or(Path::new("."));
-        let base = std::path::absolute(base).unwrap_or(base.to_path_buf());
+        let base =
+            std::env::current_dir().map_or(base.to_path_buf(), |cwd| lexical(&cwd.join(base)));
         Self::from_raw(raw, &base)
     }
 

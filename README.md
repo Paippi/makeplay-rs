@@ -105,7 +105,7 @@ A slow server can hand conversions to faster machines while they're on. Add a
 [coordinator]
 listen = "0.0.0.0:8740"      # keep this port to your home network
 token_file = "worker-token"  # a shared secret, e.g. from: openssl rand -hex 24
-local_jobs = 1               # conversions the server still runs itself (0: workers only)
+local_jobs = 1               # workers built into the server's makeplay (0: only `makeplay worker`s)
 ```
 
 and on each helping machine run

@@ -184,12 +184,13 @@ fn run<'a>(
     on_start: &mut dyn FnMut(&Analysis<'a>),
     allow_embed: bool,
 ) -> Result<Vec<(&'a str, Outcome)>, String> {
+    // without a pool: the process's own coordinator and built-in worker (ADR-0018)
     let local;
     let pool = match opts.pool {
         Some(p) => p,
         None => {
-            local = Pool::local();
-            &local
+            local = crate::coordinator::local_pool();
+            &*local
         }
     };
     let id = SourceId::of(video).map_err(|e| format!("can't read {}: {e}", video.display()))?;
